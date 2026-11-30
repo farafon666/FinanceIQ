@@ -517,6 +517,57 @@ async def register_and_login(
     return profile
 
 
+async def test_invalid_json_does_not_mutate_auth_state(
+    financial_engine: AsyncEngine, subtests: pytest.Subtests
+) -> None:
+    async with auth_client() as client, financial_engine.connect() as observer:
+        profile = await register_and_login(client)
+        csrf = client.cookies[CSRF_COOKIE]
+        counters = select(AuthRateLimit.scope, AuthRateLimit.attempt_count).order_by(
+            AuthRateLimit.scope
+        )
+        before_counters = (await observer.execute(counters)).all()
+        before_sessions = (await observer.execute(select(AuthSession.id))).all()
+
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            registration = (
+                '{"email":"json-regression@example.org",'
+                '"password":"Synthetic password for session tests",'
+                f'"timezone":{literal}}}'
+            )
+            login_body = f'{{"email":"{EMAIL}","password":{literal}}}'
+            timezone = f'{{"timezone":{literal}}}'
+            for method, path, body in (
+                ("POST", REGISTER, registration),
+                ("POST", LOGIN, login_body),
+                ("PATCH", ME, timezone),
+            ):
+                with subtests.test(path=path, literal=literal):
+                    response = await client.request(
+                        method,
+                        path,
+                        content=body.encode(),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-CSRF-Token": csrf,
+                        },
+                    )
+                    assert response.status_code == 400
+                    assert response.json() == {
+                        "error": {
+                            "code": "invalid_json",
+                            "message": "Проверьте формат JSON.",
+                        }
+                    }
+                    assert response.headers["cache-control"] == "no-store"
+                    assert "set-cookie" not in response.headers
+
+        assert (await client.get(ME)).json() == profile
+        assert list(await observer.scalars(select(User.email))) == [EMAIL]
+        assert (await observer.execute(select(AuthSession.id))).all() == before_sessions
+        assert (await observer.execute(counters)).all() == before_counters
+
+
 def assert_authentication_required(response: httpx.Response) -> None:
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "authentication_required"

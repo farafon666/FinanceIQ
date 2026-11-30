@@ -83,30 +83,48 @@ def test_invalid_origin_is_rejected_before_reading_body(
     assert "set-cookie" not in response.headers
 
 
+@pytest.mark.parametrize("path", [REGISTER, LOGIN])
 @pytest.mark.parametrize(
     ("content", "content_type", "status", "code"),
     [
         ("{ private-json-marker", "application/json", 400, "invalid_json"),
         (b'"\xff"', "application/json", 400, "invalid_json"),
-        ("private-json-marker", "text/plain", 415, "unsupported_media_type"),
+        (b"NaN", "application/json", 400, "invalid_json"),
+        (
+            b'{"private-json-marker":[Infinity]}',
+            "application/json",
+            400,
+            "invalid_json",
+        ),
+        (b'{"email":-Infinity}', "application/json", 400, "invalid_json"),
+        (b"NaN", "text/plain", 415, "unsupported_media_type"),
         ("{}", "application/vnd.example+json", 415, "unsupported_media_type"),
         ("{}", None, 415, "unsupported_media_type"),
         (b"", None, 422, "validation_error"),
+        (b'{"email":"NaN"}', "application/json", 422, "validation_error"),
+        (b'{"email":1e400}', "application/json", 422, "validation_error"),
     ],
 )
 def test_media_type_and_json_errors(
     client: TestClient,
+    path: str,
     content: str | bytes,
     content_type: str | None,
     status: int,
     code: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     headers = {"Content-Type": content_type} if content_type else {}
-    response = client.post(REGISTER, content=content, headers=headers)
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(path, content=content, headers=headers)
     assert response.status_code == status
-    assert response.json()["error"]["code"] == code
+    error = response.json()["error"]
+    assert error["code"] == code
+    if status == 400:
+        assert set(error) == {"code", "message"}
+    assert response.headers["content-type"] == "application/json"
     assert response.headers["cache-control"] == "no-store"
-    assert "private-json-marker" not in response.text
+    assert "private-json-marker" not in response.text + caplog.text
 
 
 @pytest.mark.parametrize(

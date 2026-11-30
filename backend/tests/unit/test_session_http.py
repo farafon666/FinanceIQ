@@ -105,7 +105,7 @@ def test_patch_timezone_checks_session_and_csrf_before_body(
         "PATCH",
         ME,
         headers=headers,
-        content=UnreadableBody() if unreadable else b"{ private-json-marker",
+        content=UnreadableBody() if unreadable else b"NaN",
     )
     response = client.send(request)
     assert response.status_code == status
@@ -119,10 +119,33 @@ def test_patch_timezone_checks_session_and_csrf_before_body(
     [
         (b"{ private-json-marker", "application/json", 400, "invalid_json", None),
         (b'"\xff"', "application/json", 400, "invalid_json", None),
-        (b"{}", "text/plain", 415, "unsupported_media_type", None),
+        (b"NaN", "application/json", 400, "invalid_json", None),
+        (
+            b'{"private-json-marker":[Infinity]}',
+            "application/json",
+            400,
+            "invalid_json",
+            None,
+        ),
+        (b'{"timezone":-Infinity}', "application/json", 400, "invalid_json", None),
+        (b"NaN", "text/plain", 415, "unsupported_media_type", None),
         (b"{}", None, 415, "unsupported_media_type", None),
         (b"", None, 422, "validation_error", ([], "required")),
         (b"null", "application/json", 422, "validation_error", ([], "invalid_type")),
+        (
+            b'{"timezone":"NaN"}',
+            "application/json",
+            422,
+            "validation_error",
+            (["timezone"], "invalid_value"),
+        ),
+        (
+            b'{"timezone":1e400}',
+            "application/json",
+            422,
+            "validation_error",
+            (["timezone"], "invalid_type"),
+        ),
         (
             b'{"timezone":"Invalid/private-json-marker"}',
             "application/json",
@@ -152,15 +175,19 @@ def test_patch_timezone_validates_body_after_access_checks(
     headers = session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)}
     if content_type is not None:
         headers["Content-Type"] = content_type
-    response = client.patch(ME, content=content, headers=headers)
+    with caplog.at_level("DEBUG"):
+        response = client.patch(ME, content=content, headers=headers)
     assert response.status_code == status
     error = response.json()["error"]
     assert error["code"] == code
+    if status == 400:
+        assert set(error) == {"code", "message"}
     if field is not None:
         path, field_code = field
         assert error["fields"] == [
             {"location": "body", "path": path, "code": field_code}
         ]
+    assert response.headers["content-type"] == "application/json"
     assert response.headers["cache-control"] == "no-store"
     assert "private-json-marker" not in response.text + caplog.text
 

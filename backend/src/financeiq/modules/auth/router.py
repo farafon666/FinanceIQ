@@ -2,8 +2,9 @@
 
 import json
 import logging
+from collections.abc import Callable, Coroutine
 from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import Any
+from typing import Any, Never
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -59,10 +60,31 @@ async def _require_json_content_type(request: Request) -> None:
         raise HTTPException(status_code=415)
 
 
+def _reject_json_constant(_: str) -> Never:
+    raise ValueError("Invalid JSON constant.")
+
+
+def _decode_json(body: bytes) -> object:
+    return json.loads(body, parse_constant=_reject_json_constant)
+
+
+class _StrictJsonRequest(Request):
+    async def json(self) -> object:
+        return _decode_json(await self.body())
+
+
 class JsonRoute(SameOriginRoute):
     async def validate_request(self, request: Request) -> None:
         await super().validate_request(request)
         await _require_json_content_type(request)
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handle = super().get_route_handler()
+
+        async def strict_json(request: Request) -> Response:
+            return await handle(_StrictJsonRequest(request.scope, request.receive))
+
+        return strict_json
 
 
 class AuthResponseMiddleware:
@@ -257,7 +279,7 @@ async def _read_timezone_update(request: Request) -> TimezoneUpdateRequest:
     await _require_json_content_type(request)
     try:
         body = await request.body()
-        data = json.loads(body) if body else None
+        data = _decode_json(body) if body else None
     except ClientDisconnect, RecursionError, ValueError:
         raise HTTPException(status_code=400) from None
 
