@@ -88,6 +88,17 @@ GRANT USAGE ON SCHEMA public TO financeiq_runtime;
 ALTER ROLE financeiq_runtime IN DATABASE financeiq SET search_path = public;
 ALTER ROLE financeiq_migrator IN DATABASE financeiq SET search_path = public;
 
+-- Keep PostgreSQL errors visible without logging row contents or SQL in normal sessions.
+-- These database defaults take effect on new connections.
+ALTER DATABASE financeiq SET log_error_verbosity = terse;
+ALTER DATABASE financeiq SET log_min_error_statement = panic;
+ALTER DATABASE financeiq SET log_statement = none;
+ALTER DATABASE financeiq SET log_parameter_max_length = 0;
+ALTER DATABASE financeiq SET log_parameter_max_length_on_error = 0;
+ALTER DATABASE financeiq SET log_min_duration_statement = -1;
+ALTER DATABASE financeiq SET log_min_duration_sample = -1;
+ALTER DATABASE financeiq SET log_transaction_sample_rate = 0;
+
 -- Global within this database: a per-schema REVOKE cannot undo PUBLIC EXECUTE.
 ALTER DEFAULT PRIVILEGES FOR ROLE financeiq_migrator
     REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;

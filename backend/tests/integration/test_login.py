@@ -798,6 +798,83 @@ async def test_timezone_commit_failure_preserves_saved_profile(
                 )
 
 
+async def test_timezone_write_failure_keeps_profile_data_out_of_postgres_logs(
+    runtime_postgres: TestPostgres,
+    financial_engine: AsyncEngine,
+    financial_migrator: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    email = "timezone-log@example.org"
+    timezone = "Europe/Saratov"
+    constraint = "auth_test_timezone_log_check"
+    async with auth_client() as client:
+        profile = await register_and_login(client, email)
+        async with financial_migrator.begin() as connection:
+            await connection.execute(
+                text(
+                    f"ALTER TABLE users ADD CONSTRAINT {constraint} CHECK (timezone <> '{timezone}')"
+                )
+            )
+        try:
+            async with financial_engine.connect() as connection:
+                password_hash, since = (
+                    await connection.execute(
+                        select(User.password_hash, func.clock_timestamp()).where(
+                            User.email == email
+                        )
+                    )
+                ).one()
+            response = await client.patch(
+                ME,
+                json={"timezone": timezone},
+                headers={"X-CSRF-Token": client.cookies[CSRF_COOKIE]},
+            )
+            assert response.status_code == 500
+            assert response.json()["error"]["code"] == "internal_error"
+            assert response.headers["cache-control"] == "no-store"
+            assert "set-cookie" not in response.headers
+            if any(
+                value in response.text or value in caplog.text
+                for value in (email, password_hash, timezone, constraint)
+            ):
+                pytest.fail("Profile write error exposed private data.", pytrace=False)
+            assert (await client.get(ME)).json() == profile
+
+            deadline = asyncio.get_running_loop().time() + 5
+            while True:
+                result = runtime_postgres.docker(
+                    "logs",
+                    "--since",
+                    since.isoformat(),
+                    runtime_postgres.container,
+                    check=False,
+                )
+                if result.returncode:
+                    pytest.fail("Could not read the PostgreSQL log.", pytrace=False)
+                log = result.stdout + result.stderr
+                if any(
+                    "ERROR:" in line and constraint in line for line in log.splitlines()
+                ):
+                    break
+                if asyncio.get_running_loop().time() >= deadline:
+                    pytest.fail(
+                        "PostgreSQL did not log the write error.", pytrace=False
+                    )
+                await asyncio.sleep(0.1)
+            if any(value in log for value in (email, password_hash, timezone)):
+                pytest.fail("PostgreSQL logged private profile values.", pytrace=False)
+            if any(
+                field in log
+                for field in ("DETAIL:", "CONTEXT:", "STATEMENT:", "UPDATE users SET")
+            ):
+                pytest.fail("PostgreSQL logged SQL or error details.", pytrace=False)
+        finally:
+            async with financial_migrator.begin() as connection:
+                await connection.execute(
+                    text(f"ALTER TABLE users DROP CONSTRAINT {constraint}")
+                )
+
+
 async def test_logout_checks_expiry_after_waiting_for_session_lock(
     financial_engine: AsyncEngine,
 ) -> None:

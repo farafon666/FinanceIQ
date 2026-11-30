@@ -179,7 +179,7 @@ class ComposeIntegrationTests(unittest.TestCase):
             verify=ssl.create_default_context(cafile=str(self.ca_certificate)),
         )
 
-    def sql(self, statement: str) -> str:
+    def sql(self, statement: str, *, user: str = "postgres") -> str:
         return self.compose(
             "exec",
             "-T",
@@ -187,7 +187,7 @@ class ComposeIntegrationTests(unittest.TestCase):
             "psql",
             "-X",
             "-U",
-            "postgres",
+            user,
             "-d",
             "financeiq",
             "-v",
@@ -204,6 +204,7 @@ class ComposeIntegrationTests(unittest.TestCase):
 
     def test_lifecycle_readiness_persistence_and_migration_failure(self) -> None:
         self.up()
+        self.assertEqual(self.sql("SHOW log_error_verbosity"), "terse")
         self.assertEqual(self.required_state("migrate")["State"]["ExitCode"], 0)
         self.assertEqual(
             self.required_state("backend")["State"]["Health"]["Status"], "healthy"
@@ -256,6 +257,8 @@ class ComposeIntegrationTests(unittest.TestCase):
             # Leave an active session for the existing persistence checks.
             login = client.post(auth_url + "/login", json=credentials, headers=origin)
             self.assertEqual(login.status_code, 204)
+            auth_cookies = httpx.Cookies(client.cookies)
+            self.sensitive_values.extend(auth_cookies.values())
         current = self.compose(
             "run", "--rm", "--no-deps", "migrate", "migrate", "current"
         )
@@ -305,6 +308,55 @@ class ComposeIntegrationTests(unittest.TestCase):
         self.compose("down")
         self.up()
         self.assertEqual(self.sql("SELECT value FROM public.compose_probe"), "17")
+
+        # Exercise the documented update on a populated volume, with a missing setting.
+        self.compose("stop", "backend")
+        self.sql("ALTER DATABASE financeiq RESET log_error_verbosity")
+        self.compose(
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-X",
+            "-U",
+            "postgres",
+            "-d",
+            "financeiq",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-f",
+            "/opt/financeiq/bootstrap.sql",
+        )
+        self.up()
+        settings = self.sql(
+            """
+            SELECT name, setting FROM pg_settings WHERE name IN (
+                'log_error_verbosity', 'log_min_error_statement', 'log_statement',
+                'log_parameter_max_length', 'log_parameter_max_length_on_error',
+                'log_min_duration_statement', 'log_min_duration_sample',
+                'log_transaction_sample_rate'
+            ) ORDER BY name
+            """,
+            user="financeiq_runtime",
+        )
+        self.assertEqual(
+            settings.splitlines(),
+            [
+                "log_error_verbosity|terse",
+                "log_min_duration_sample|-1",
+                "log_min_duration_statement|-1",
+                "log_min_error_statement|panic",
+                "log_parameter_max_length|0",
+                "log_parameter_max_length_on_error|0",
+                "log_statement|none",
+                "log_transaction_sample_rate|0",
+            ],
+        )
+        with self.tls_client() as client:
+            client.cookies.update(auth_cookies)
+            saved_profile = client.get(auth_url + "/me")
+            self.assertEqual(saved_profile.status_code, 200)
+            self.assertEqual(saved_profile.json(), updated.json())
 
         self.compose("stop", "postgres")
         self.wait_health("backend", "unhealthy")

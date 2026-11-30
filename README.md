@@ -261,6 +261,17 @@ docker compose --env-file .env.compose down
 
 Изменения исходников применяются повторным `up --build --wait --wait-timeout 180`. Автоперезагрузка и монтирование исходников отключены. Обычный `down` сохраняет именованный volume, смонтированный в `/var/lib/postgresql`; контейнеры не настроены на автоматический запуск после перезапуска Docker. Команда `restart` не заменяет применение миграций через `up`.
 
+### Обновление настроек журналирования
+
+Для существующего volume примените настройки журналирования БД через административный bootstrap. На пустом volume он выполняется при первом запуске. Повторное применение SQL сохраняет данные и пароли. Backend запускается заново, чтобы его пул открыл соединения с новыми настройками.
+
+```text
+docker compose --env-file .env.compose stop backend
+docker compose --env-file .env.compose up -d --wait postgres
+docker compose --env-file .env.compose exec -T postgres psql -X -U postgres -d financeiq -v ON_ERROR_STOP=1 -f /opt/financeiq/bootstrap.sql
+docker compose --env-file .env.compose up --wait --wait-timeout 180
+```
+
 ### Существующий volume и восстановление
 
 Init-скрипты выполняются только на пустом volume. Повторный запуск не меняет пароли, а изменение файлов secrets не обновляет credentials существующей БД. Неверный пароль migrator останавливает запуск до API; неверный runtime-пароль приводит к `unhealthy` backend.
@@ -307,6 +318,8 @@ psql -X -h 127.0.0.1 -p 5432 -U postgres -d financeiq
 ```
 
 `createdb` выполняется один раз. Bootstrap повторяем: его запускает владелец БД, он не пересоздает БД, не сбрасывает пароли и отклоняет несовместимые атрибуты ролей, владение runtime объектами и опасные существующие grants. Роли создаются без паролей и не доступны по password-auth до их отдельного назначения.
+
+Для обновления отдельной локальной установки остановите backend, повторите команду `psql -f infra/postgres/bootstrap.sql` администратором с правом задавать параметры журналирования и запустите backend. Проверьте настройки в новой сессии `financeiq_runtime` командой `SHOW` для каждого параметра. Ожидаются `log_error_verbosity=terse`, `log_min_error_statement=panic`, `log_statement=none`, `log_parameter_max_length=0`, `log_parameter_max_length_on_error=0`, `log_min_duration_statement=-1`, `log_min_duration_sample=-1` и `log_transaction_sample_rate=0`. Та же проверка применима к Compose.
 
 | Роль | Разрешения |
 | --- | --- |
