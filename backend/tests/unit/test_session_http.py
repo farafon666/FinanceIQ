@@ -1,16 +1,30 @@
 """Public contracts for protected Auth routes without a database."""
 
 from collections.abc import Iterator
+from hashlib import sha256
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import SyncByteStream
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from financeiq.main import create_app
+from financeiq.modules.auth import dependencies
+from financeiq.modules.auth.domain import encode_token
+from financeiq.modules.auth.service import AuthenticatedSession
 
 ME = "/api/v1/auth/me"
 LOGOUT = "/api/v1/auth/logout"
 COOKIE = "__Host-financeiq-session"
 ORIGIN = "https://test"
+SESSION_TOKEN = encode_token(b"s" * 32)
+CSRF_SECRET = b"c" * 32
+
+
+class UnreadableBody(SyncByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        raise AssertionError("The rejected request body must stay unread.")
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +41,25 @@ def auth_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 def client() -> Iterator[TestClient]:
     with TestClient(create_app(), base_url=ORIGIN) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def session_headers(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    async def authenticate(
+        session: AsyncSession, token: str | None
+    ) -> AuthenticatedSession | None:
+        if token != SESSION_TOKEN:
+            return None
+        return AuthenticatedSession(
+            id=UUID(int=1),
+            user_id=UUID(int=2),
+            email="test@example.org",
+            timezone="UTC",
+            csrf_token_hash=sha256(CSRF_SECRET).digest(),
+        )
+
+    monkeypatch.setattr(dependencies, "authenticate_session", authenticate)
+    return {"Origin": ORIGIN, "Cookie": f"{COOKIE}={SESSION_TOKEN}"}
 
 
 @pytest.mark.parametrize(
@@ -50,24 +83,96 @@ def test_missing_or_noncanonical_cookie_is_unauthenticated(
 
 
 @pytest.mark.parametrize(
-    ("content_type", "status", "code"),
+    ("has_session", "status", "code"),
     [
-        ("application/json", 400, "invalid_json"),
-        ("text/plain", 415, "unsupported_media_type"),
-        (None, 415, "unsupported_media_type"),
+        (False, 401, "authentication_required"),
+        (True, 403, "forbidden"),
     ],
 )
-def test_patch_timezone_rejects_invalid_json_or_media_type(
-    client: TestClient, content_type: str | None, status: int, code: str
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_patch_timezone_checks_session_and_csrf_before_body(
+    client: TestClient,
+    session_headers: dict[str, str],
+    has_session: bool,
+    status: int,
+    code: str,
+    unreadable: bool,
 ) -> None:
-    headers = {"Origin": ORIGIN}
-    if content_type is not None:
-        headers["Content-Type"] = content_type
-    response = client.patch(ME, content="{ private-json-marker", headers=headers)
+    headers = session_headers if has_session else {"Origin": ORIGIN}
+    if not unreadable:
+        headers = headers | {"Content-Type": "application/json"}
+    request = client.build_request(
+        "PATCH",
+        ME,
+        headers=headers,
+        content=UnreadableBody() if unreadable else b"{ private-json-marker",
+    )
+    response = client.send(request)
     assert response.status_code == status
     assert response.json()["error"]["code"] == code
     assert response.headers["cache-control"] == "no-store"
-    assert "private-json-marker" not in response.text
+    assert "set-cookie" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("content", "content_type", "status", "code", "field"),
+    [
+        (b"{ private-json-marker", "application/json", 400, "invalid_json", None),
+        (b'"\xff"', "application/json", 400, "invalid_json", None),
+        (b"{}", "text/plain", 415, "unsupported_media_type", None),
+        (b"{}", None, 415, "unsupported_media_type", None),
+        (b"", None, 422, "validation_error", ([], "required")),
+        (b"null", "application/json", 422, "validation_error", ([], "invalid_type")),
+        (
+            b'{"timezone":"Invalid/private-json-marker"}',
+            "application/json",
+            422,
+            "validation_error",
+            (["timezone"], "invalid_value"),
+        ),
+        (
+            b'{"timezone":"UTC","private-json-marker":1}',
+            "application/json",
+            422,
+            "validation_error",
+            ([], "unknown_field"),
+        ),
+    ],
+)
+def test_patch_timezone_validates_body_after_access_checks(
+    client: TestClient,
+    session_headers: dict[str, str],
+    content: bytes,
+    content_type: str | None,
+    status: int,
+    code: str,
+    field: tuple[list[str], str] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    headers = session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)}
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    response = client.patch(ME, content=content, headers=headers)
+    assert response.status_code == status
+    error = response.json()["error"]
+    assert error["code"] == code
+    if field is not None:
+        path, field_code = field
+        assert error["fields"] == [
+            {"location": "body", "path": path, "code": field_code}
+        ]
+    assert response.headers["cache-control"] == "no-store"
+    assert "private-json-marker" not in response.text + caplog.text
+
+
+def test_profile_method_not_allowed_lists_registered_methods(
+    client: TestClient,
+) -> None:
+    response = client.post(ME)
+    assert response.status_code == 405
+    assert response.headers["allow"] == "GET, PATCH"
+    assert response.json()["error"]["code"] == "method_not_allowed"
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_openapi_describes_protected_routes(client: TestClient) -> None:
@@ -83,8 +188,10 @@ def test_openapi_describes_protected_routes(client: TestClient) -> None:
     assert "Set-Cookie" in logout["responses"]["204"]["headers"]
     body = change_timezone["requestBody"]
     assert body["required"] is True
-    body_schema = body["content"]["application/json"]["schema"]["$ref"].split("/")[-1]
-    fields = schema["components"]["schemas"][body_schema]
+    assert body["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/TimezoneUpdateRequest"
+    }
+    fields = schema["components"]["schemas"]["TimezoneUpdateRequest"]
     assert fields["required"] == ["timezone"]
     assert set(fields["properties"]) == {"timezone"}
     assert fields["properties"]["timezone"]["type"] == "string"

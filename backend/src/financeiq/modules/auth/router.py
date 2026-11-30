@@ -1,12 +1,16 @@
 """Auth commands, client address policy and secure session cookies."""
 
+import json
 import logging
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import MutableHeaders
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from financeiq.api.dependencies import DatabaseSession
@@ -46,15 +50,19 @@ _logger = logging.getLogger(__name__)
 AUTH_PREFIX = "/auth"
 
 
+async def _require_json_content_type(request: Request) -> None:
+    content_type = request.headers.get("content-type")
+    if content_type is None:
+        if await request.body():
+            raise HTTPException(status_code=415)
+    elif content_type.partition(";")[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415)
+
+
 class JsonRoute(SameOriginRoute):
     async def validate_request(self, request: Request) -> None:
         await super().validate_request(request)
-        content_type = request.headers.get("content-type")
-        if content_type is None:
-            if await request.body():
-                raise HTTPException(status_code=415)
-        elif content_type.partition(";")[0].strip().lower() != "application/json":
-            raise HTTPException(status_code=415)
+        await _require_json_content_type(request)
 
 
 class AuthResponseMiddleware:
@@ -245,16 +253,52 @@ async def me(current: CurrentSession) -> UserProfile:
     )
 
 
-@_json_router.patch(
+async def _read_timezone_update(request: Request) -> TimezoneUpdateRequest:
+    await _require_json_content_type(request)
+    try:
+        body = await request.body()
+        data = json.loads(body) if body else None
+    except ClientDisconnect, RecursionError, ValueError:
+        raise HTTPException(status_code=400) from None
+
+    if not body:
+        raise RequestValidationError([{"type": "missing", "loc": ("body",)}])
+    try:
+        return TimezoneUpdateRequest.model_validate(data)
+    except ValidationError as error:
+        raise RequestValidationError(
+            [
+                {"type": issue["type"], "loc": ("body", *issue["loc"])}
+                for issue in error.errors(
+                    include_url=False, include_context=False, include_input=False
+                )
+            ]
+        ) from None
+
+
+@router.patch(
     "/me",
     responses=_json_errors | _session_errors | {403: _forbidden_write},
-    openapi_extra=_csrf_openapi,
+    openapi_extra=_csrf_openapi
+    | {
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "$ref": f"#/components/schemas/{TimezoneUpdateRequest.__name__}"
+                    }
+                }
+            },
+        }
+    },
 )
 async def patch_timezone(
-    payload: TimezoneUpdateRequest,
+    request: Request,
     current: CurrentWriteSession,
     session: DatabaseSession,
 ) -> UserProfile:
+    payload = await _read_timezone_update(request)
     profile = await change_timezone(
         session, user_id=current.user_id, timezone=payload.timezone
     )

@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -20,6 +21,18 @@ from financeiq.db.errors import DATABASE_EXCEPTIONS, DatabaseError, finish_clean
 from financeiq.db.session import create_engine, create_session_factory
 from financeiq.modules.auth.cleanup import run_auth_cleanup
 from financeiq.modules.auth.router import AUTH_PREFIX, AuthResponseMiddleware
+from financeiq.modules.auth.schemas import TimezoneUpdateRequest
+
+
+class _FinanceIQAPI(FastAPI):
+    def openapi(self) -> dict[str, Any]:
+        schema = super().openapi()
+        # The PATCH handler reads its body after the access dependencies run.
+        schemas = schema["components"]["schemas"]
+        model_name = TimezoneUpdateRequest.__name__
+        if model_name not in schemas:
+            schemas[model_name] = TimezoneUpdateRequest.model_json_schema()
+        return schema
 
 
 async def _stop_auth_cleanup(task: asyncio.Task[None]) -> None:
@@ -65,7 +78,7 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
                 if not cancelled:
                     raise
 
-    app = FastAPI(
+    app = _FinanceIQAPI(
         title="FinanceIQ API",
         debug=False,
         lifespan=lifespan,

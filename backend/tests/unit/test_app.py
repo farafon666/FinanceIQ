@@ -48,7 +48,9 @@ class ApplicationTests(unittest.TestCase):
     def test_health_requires_versioned_path_and_get_method(self) -> None:
         with TestClient(create_app()) as client:
             self.assertEqual(client.get("/health").status_code, 404)
-            self.assertEqual(client.post("/api/v1/health").status_code, 405)
+            response = client.post("/api/v1/health")
+            self.assertEqual(response.status_code, 405)
+            self.assertEqual(response.headers["allow"], "GET")
 
     def test_development_and_test_expose_documented_health(self) -> None:
         for app_env in ("development", "test"):

@@ -7,8 +7,10 @@ from typing import Literal
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import iter_route_contexts
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException
+from starlette.routing import Match
 
 _logger = logging.getLogger(__name__)
 _ERRORS = {
@@ -79,7 +81,27 @@ async def http_error_handler(request: Request, error: Exception) -> JSONResponse
     if error.status_code not in _ERRORS:
         _logger.error("internal_error")
         return error_response(500)
-    return error_response(error.status_code, headers=error.headers)
+    response = error_response(error.status_code, headers=error.headers)
+    if error.status_code == 405:
+        methods = _allowed_methods(request)
+        if methods:
+            response.headers["Allow"] = ", ".join(sorted(methods))
+    return response
+
+
+def _allowed_methods(request: Request) -> set[str]:
+    methods: set[str] = set()
+    for route in iter_route_contexts(request.app.routes):
+        route_methods = route.methods
+        if not route_methods:
+            continue
+        match, _ = route.matches(request.scope)
+        if match is Match.FULL:
+            # A matched endpoint supplied its own 405 response.
+            return set()
+        if match is Match.PARTIAL:
+            methods.update(route_methods)
+    return methods
 
 
 async def request_validation_error_handler(
