@@ -15,23 +15,26 @@ from financeiq.api.errors import (
     http_error_handler,
     request_validation_error_handler,
 )
+from financeiq.api.private_responses import PrivateResponseMiddleware
 from financeiq.api.router import API_PREFIX, create_router
 from financeiq.core.config import ConfigurationError, load_settings
 from financeiq.db.errors import DATABASE_EXCEPTIONS, DatabaseError, finish_cleanup
 from financeiq.db.session import create_engine, create_session_factory
+from financeiq.modules.accounts.router import ACCOUNTS_PREFIX
+from financeiq.modules.accounts.schemas import AccountCreateRequest
 from financeiq.modules.auth.cleanup import run_auth_cleanup
-from financeiq.modules.auth.router import AUTH_PREFIX, AuthResponseMiddleware
+from financeiq.modules.auth.router import AUTH_PREFIX
 from financeiq.modules.auth.schemas import TimezoneUpdateRequest
 
 
 class _FinanceIQAPI(FastAPI):
     def openapi(self) -> dict[str, Any]:
         schema = super().openapi()
-        # The PATCH handler reads its body after the access dependencies run.
+        # These handlers read their bodies after the access dependencies run.
         schemas = schema["components"]["schemas"]
-        model_name = TimezoneUpdateRequest.__name__
-        if model_name not in schemas:
-            schemas[model_name] = TimezoneUpdateRequest.model_json_schema()
+        for model in (TimezoneUpdateRequest, AccountCreateRequest):
+            if model.__name__ not in schemas:
+                schemas[model.__name__] = model.model_json_schema()
         return schema
 
 
@@ -93,6 +96,9 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
     app.add_exception_handler(DatabaseError, database_error_handler)
     app.add_exception_handler(HTTPException, http_error_handler)
     app.add_exception_handler(RequestValidationError, request_validation_error_handler)
-    app.add_middleware(AuthResponseMiddleware, prefix=API_PREFIX + AUTH_PREFIX)
+    app.add_middleware(
+        PrivateResponseMiddleware,
+        prefixes=(API_PREFIX + AUTH_PREFIX, API_PREFIX + ACCOUNTS_PREFIX),
+    )
     app.include_router(create_router())
     return app

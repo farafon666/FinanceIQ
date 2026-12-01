@@ -3,6 +3,7 @@
 from fastapi import APIRouter
 
 from financeiq.api.health import router as health_router
+from financeiq.modules.accounts.router import router as accounts_router
 from financeiq.modules.auth.router import router as auth_router
 
 API_PREFIX = "/api/v1"
@@ -12,4 +13,5 @@ def create_router() -> APIRouter:
     router = APIRouter(prefix=API_PREFIX)
     router.include_router(health_router)
     router.include_router(auth_router)
+    router.include_router(accounts_router)
     return router

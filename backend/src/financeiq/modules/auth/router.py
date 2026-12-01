@@ -1,25 +1,23 @@
 """Auth commands, client address policy and secure session cookies."""
 
-import json
-import logging
 from collections.abc import Callable, Coroutine
 from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import Any, Never
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
-from starlette.datastructures import MutableHeaders
-from starlette.requests import ClientDisconnect
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from financeiq.api.dependencies import DatabaseSession
 from financeiq.api.errors import (
     AuthenticationRequired,
     ErrorResponse,
     ValidationErrorResponse,
-    error_response,
+)
+from financeiq.api.json_body import (
+    decode_json,
+    json_request_body,
+    read_json_model,
+    require_json_content_type,
 )
 from financeiq.api.origin import SameOriginRoute
 from financeiq.core.config import Settings
@@ -47,36 +45,18 @@ from financeiq.modules.auth.service import (
     register_user,
 )
 
-_logger = logging.getLogger(__name__)
 AUTH_PREFIX = "/auth"
-
-
-async def _require_json_content_type(request: Request) -> None:
-    content_type = request.headers.get("content-type")
-    if content_type is None:
-        if await request.body():
-            raise HTTPException(status_code=415)
-    elif content_type.partition(";")[0].strip().lower() != "application/json":
-        raise HTTPException(status_code=415)
-
-
-def _reject_json_constant(_: str) -> Never:
-    raise ValueError("Invalid JSON constant.")
-
-
-def _decode_json(body: bytes) -> object:
-    return json.loads(body, parse_constant=_reject_json_constant)
 
 
 class _StrictJsonRequest(Request):
     async def json(self) -> object:
-        return _decode_json(await self.body())
+        return decode_json(await self.body())
 
 
 class JsonRoute(SameOriginRoute):
     async def validate_request(self, request: Request) -> None:
         await super().validate_request(request)
-        await _require_json_content_type(request)
+        await require_json_content_type(request)
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handle = super().get_route_handler()
@@ -85,37 +65,6 @@ class JsonRoute(SameOriginRoute):
             return await handle(_StrictJsonRequest(request.scope, request.receive))
 
         return strict_json
-
-
-class AuthResponseMiddleware:
-    def __init__(self, app: ASGIApp, *, prefix: str) -> None:
-        self.app = app
-        self.prefix = prefix
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or (
-            scope["path"] != self.prefix
-            and not scope["path"].startswith(self.prefix + "/")
-        ):
-            await self.app(scope, receive, send)
-            return
-
-        started = False
-
-        async def send_auth(message: Message) -> None:
-            nonlocal started
-            if message["type"] == "http.response.start":
-                started = True
-                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
-            await send(message)
-
-        try:
-            await self.app(scope, receive, send_auth)
-        except Exception:
-            _logger.error("internal_error")
-            if started:
-                raise RuntimeError("Auth response failed.") from None
-            await error_response(500)(scope, receive, send_auth)
 
 
 router = APIRouter(prefix=AUTH_PREFIX, tags=["auth"], route_class=SameOriginRoute)
@@ -275,52 +224,17 @@ async def me(current: CurrentSession) -> UserProfile:
     )
 
 
-async def _read_timezone_update(request: Request) -> TimezoneUpdateRequest:
-    await _require_json_content_type(request)
-    try:
-        body = await request.body()
-        data = _decode_json(body) if body else None
-    except ClientDisconnect, RecursionError, ValueError:
-        raise HTTPException(status_code=400) from None
-
-    if not body:
-        raise RequestValidationError([{"type": "missing", "loc": ("body",)}])
-    try:
-        return TimezoneUpdateRequest.model_validate(data)
-    except ValidationError as error:
-        raise RequestValidationError(
-            [
-                {"type": issue["type"], "loc": ("body", *issue["loc"])}
-                for issue in error.errors(
-                    include_url=False, include_context=False, include_input=False
-                )
-            ]
-        ) from None
-
-
 @router.patch(
     "/me",
     responses=_json_errors | _session_errors | {403: _forbidden_write},
-    openapi_extra=_csrf_openapi
-    | {
-        "requestBody": {
-            "required": True,
-            "content": {
-                "application/json": {
-                    "schema": {
-                        "$ref": f"#/components/schemas/{TimezoneUpdateRequest.__name__}"
-                    }
-                }
-            },
-        }
-    },
+    openapi_extra=_csrf_openapi | json_request_body(TimezoneUpdateRequest),
 )
 async def patch_timezone(
     request: Request,
     current: CurrentWriteSession,
     session: DatabaseSession,
 ) -> UserProfile:
-    payload = await _read_timezone_update(request)
+    payload = await read_json_model(request, TimezoneUpdateRequest)
     profile = await change_timezone(
         session, user_id=current.user_id, timezone=payload.timezone
     )

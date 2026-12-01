@@ -1,4 +1,4 @@
-"""Public contracts for protected Auth routes without a database."""
+"""Public contracts for protected routes without a database."""
 
 from collections.abc import Iterator
 from hashlib import sha256
@@ -16,6 +16,7 @@ from financeiq.modules.auth.service import AuthenticatedSession
 
 ME = "/api/v1/auth/me"
 LOGOUT = "/api/v1/auth/logout"
+ACCOUNTS = "/api/v1/accounts"
 COOKIE = "__Host-financeiq-session"
 ORIGIN = "https://test"
 SESSION_TOKEN = encode_token(b"s" * 32)
@@ -276,3 +277,183 @@ def test_production_exposes_protected_session_routes(
         ):
             assert response.status_code == 401
             assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("origin", "has_session", "csrf", "status", "code"),
+    [
+        (None, False, None, 403, "forbidden"),
+        ("https://wrong.test", False, None, 403, "forbidden"),
+        (ORIGIN, False, encode_token(CSRF_SECRET), 401, "authentication_required"),
+        (ORIGIN, True, None, 403, "forbidden"),
+        (ORIGIN, True, "wrong", 403, "forbidden"),
+    ],
+)
+def test_create_account_checks_access_before_reading_body(
+    client: TestClient,
+    session_headers: dict[str, str],
+    origin: str | None,
+    has_session: bool,
+    csrf: str | None,
+    status: int,
+    code: str,
+) -> None:
+    headers = {"Cookie": session_headers["Cookie"]} if has_session else {}
+    if origin is not None:
+        headers["Origin"] = origin
+    if csrf is not None:
+        headers["X-CSRF-Token"] = csrf
+    response = client.post(ACCOUNTS, headers=headers, content=UnreadableBody())
+    assert response.status_code == status
+    assert response.json()["error"]["code"] == code
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("content", "content_type", "status", "code", "field"),
+    [
+        (b"{ private-account-marker", "application/json", 400, "invalid_json", None),
+        (b'{"name":NaN}', "application/json", 400, "invalid_json", None),
+        (b'{"name":"\xff"}', "application/json", 400, "invalid_json", None),
+        (b"{}", "text/plain", 415, "unsupported_media_type", None),
+        (b"{}", None, 415, "unsupported_media_type", None),
+        (b"", None, 422, "validation_error", ([], "required")),
+        (b"null", "application/json", 422, "validation_error", ([], "invalid_type")),
+        (b"{}", "application/json", 422, "validation_error", (["name"], "required")),
+        (
+            b'{"name":1}',
+            "application/json",
+            422,
+            "validation_error",
+            (["name"], "invalid_type"),
+        ),
+        (
+            b'{"name":null}',
+            "application/json",
+            422,
+            "validation_error",
+            (["name"], "invalid_type"),
+        ),
+        (
+            b'{"name":"   "}',
+            "application/json",
+            422,
+            "validation_error",
+            (["name"], "invalid_value"),
+        ),
+        (
+            b'{"name":"' + b"x" * 101 + b'"}',
+            "application/json",
+            422,
+            "validation_error",
+            (["name"], "invalid_value"),
+        ),
+        (
+            rb'{"name":"private-account-marker\u0000"}',
+            "application/json",
+            422,
+            "validation_error",
+            (["name"], "invalid_value"),
+        ),
+        (
+            rb'{"name":"private-account-marker\ud800"}',
+            "application/json",
+            422,
+            "validation_error",
+            (["name"], "invalid_value"),
+        ),
+        (
+            b'{"name":"Card","private-account-marker":1}',
+            "application/json",
+            422,
+            "validation_error",
+            ([], "unknown_field"),
+        ),
+    ],
+)
+def test_create_account_validates_body(
+    client: TestClient,
+    session_headers: dict[str, str],
+    content: bytes,
+    content_type: str | None,
+    status: int,
+    code: str,
+    field: tuple[list[str], str] | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    headers = session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)}
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    response = client.post(ACCOUNTS, headers=headers, content=content)
+    assert response.status_code == status
+    error = response.json()["error"]
+    assert error["code"] == code
+    if field is not None:
+        path, field_code = field
+        assert error["fields"] == [
+            {"location": "body", "path": path, "code": field_code}
+        ]
+    assert response.headers["cache-control"] == "no-store"
+    assert "private-account-marker" not in response.text + caplog.text
+
+
+def test_accounts_get_requires_session_and_valid_uuid(
+    client: TestClient, session_headers: dict[str, str]
+) -> None:
+    detail = f"{ACCOUNTS}/private-account-marker"
+    for path in (ACCOUNTS, detail):
+        response = client.get(path)
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "authentication_required"
+        assert response.headers["cache-control"] == "no-store"
+
+    response = client.get(detail, headers=session_headers)
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"location": "path", "path": ["account_id"], "code": "invalid_type"}
+    ]
+    assert "private-account-marker" not in response.text
+
+    response = client.delete(ACCOUNTS)
+    assert response.status_code == 405
+    assert response.headers["allow"] == "GET, POST"
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_openapi_describes_accounts(client: TestClient) -> None:
+    schema = client.get("/api/v1/openapi.json").json()
+    collection = schema["paths"][ACCOUNTS]
+    assert set(collection) == {"get", "post"}
+    post = collection["post"]
+    detail = schema["paths"][f"{ACCOUNTS}/{{account_id}}"]["get"]
+    assert set(post["responses"]) == {"201", "400", "401", "403", "415", "422", "500"}
+    assert set(collection["get"]["responses"]) == {"200", "401", "500"}
+    assert set(detail["responses"]) == {"200", "401", "404", "422", "500"}
+    for operation in (collection["get"], post, detail):
+        scheme = next(iter(operation["security"][0]))
+        assert schema["components"]["securitySchemes"][scheme]["name"] == COOKIE
+    assert {
+        parameter["name"] for parameter in post["parameters"] if parameter["required"]
+    } == {
+        "Origin",
+        "X-CSRF-Token",
+    }
+    assert post["requestBody"]["required"] is True
+    assert post["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/AccountCreateRequest"
+    }
+    models = schema["components"]["schemas"]
+    assert models["AccountCreateRequest"]["required"] == ["name"]
+    assert models["AccountCreateRequest"]["additionalProperties"] is False
+    assert models["AccountResponse"]["properties"]["currency_code"]["const"] == "RUB"
+    assert (
+        models["AccountResponse"]["properties"]["created_at"]["format"] == "date-time"
+    )
+    assert models["AccountListResponse"]["properties"]["items"]["items"] == {
+        "$ref": "#/components/schemas/AccountResponse"
+    }
+    assert "Location" in post["responses"]["201"]["headers"]
+    assert post["responses"]["201"]["content"] == detail["responses"]["200"]["content"]
+    assert detail["responses"]["422"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ValidationErrorResponse"
+    }
