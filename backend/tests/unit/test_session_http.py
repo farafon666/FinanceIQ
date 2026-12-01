@@ -17,6 +17,7 @@ from financeiq.modules.auth.service import AuthenticatedSession
 ME = "/api/v1/auth/me"
 LOGOUT = "/api/v1/auth/logout"
 ACCOUNTS = "/api/v1/accounts"
+ACCOUNT = f"{ACCOUNTS}/{UUID(int=3)}"
 COOKIE = "__Host-financeiq-session"
 ORIGIN = "https://test"
 SESSION_TOKEN = encode_token(b"s" * 32)
@@ -371,9 +372,12 @@ def test_create_account_checks_access_before_reading_body(
         ),
     ],
 )
-def test_create_account_validates_body(
+@pytest.mark.parametrize(("method", "path"), [("POST", ACCOUNTS), ("PATCH", ACCOUNT)])
+def test_account_name_writes_validate_body(
     client: TestClient,
     session_headers: dict[str, str],
+    method: str,
+    path: str,
     content: bytes,
     content_type: str | None,
     status: int,
@@ -384,14 +388,14 @@ def test_create_account_validates_body(
     headers = session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)}
     if content_type is not None:
         headers["Content-Type"] = content_type
-    response = client.post(ACCOUNTS, headers=headers, content=content)
+    response = client.request(method, path, headers=headers, content=content)
     assert response.status_code == status
     error = response.json()["error"]
     assert error["code"] == code
     if field is not None:
-        path, field_code = field
+        field_path, field_code = field
         assert error["fields"] == [
-            {"location": "body", "path": path, "code": field_code}
+            {"location": "body", "path": field_path, "code": field_code}
         ]
     assert response.headers["cache-control"] == "no-store"
     assert "private-account-marker" not in response.text + caplog.text
@@ -418,6 +422,82 @@ def test_accounts_get_requires_session_and_valid_uuid(
     assert response.status_code == 405
     assert response.headers["allow"] == "GET, POST"
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_account_changes_validate_account_id(
+    client: TestClient, session_headers: dict[str, str]
+) -> None:
+    detail = f"{ACCOUNTS}/private-account-marker"
+    headers = session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)}
+    for method, suffix, payload in (
+        ("PATCH", "", {"name": "Account"}),
+        ("POST", "/archive", {"request_id": str(UUID(int=4))}),
+        ("POST", "/restore", {"request_id": str(UUID(int=4))}),
+    ):
+        response = client.request(
+            method, f"{detail}{suffix}", json=payload, headers=headers
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["fields"] == [
+            {"location": "path", "path": ["account_id"], "code": "invalid_type"}
+        ]
+        assert "private-account-marker" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("PATCH", ACCOUNT),
+        ("POST", f"{ACCOUNT}/archive"),
+        ("POST", f"{ACCOUNT}/restore"),
+    ],
+)
+def test_account_changes_check_access_before_reading_body(
+    client: TestClient, session_headers: dict[str, str], method: str, path: str
+) -> None:
+    for headers, status, code in (
+        ({}, 403, "forbidden"),
+        ({"Origin": ORIGIN}, 401, "authentication_required"),
+        (session_headers, 403, "forbidden"),
+    ):
+        response = client.request(
+            method, path, headers=headers, content=UnreadableBody()
+        )
+        assert response.status_code == status
+        assert response.json()["error"]["code"] == code
+        assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("action", ["archive", "restore"])
+@pytest.mark.parametrize(
+    ("payload", "path", "code"),
+    [
+        ({}, ["request_id"], "required"),
+        ({"request_id": "private-marker"}, ["request_id"], "invalid_type"),
+        ({"request_id": 4}, ["request_id"], "invalid_type"),
+        ({"request_id": str(UUID(int=4)), "private-marker": True}, [], "unknown_field"),
+    ],
+)
+def test_account_transition_validates_request_id(
+    client: TestClient,
+    session_headers: dict[str, str],
+    action: str,
+    payload: dict[str, object],
+    path: list[str],
+    code: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    response = client.post(
+        f"{ACCOUNT}/{action}",
+        json=payload,
+        headers=session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)},
+    )
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert error["fields"] == [{"location": "body", "path": path, "code": code}]
+    assert response.headers["cache-control"] == "no-store"
+    assert "private-marker" not in response.text + caplog.text
 
 
 def test_openapi_describes_accounts(client: TestClient) -> None:
@@ -456,4 +536,48 @@ def test_openapi_describes_accounts(client: TestClient) -> None:
     assert post["responses"]["201"]["content"] == detail["responses"]["200"]["content"]
     assert detail["responses"]["422"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/ValidationErrorResponse"
+    }
+
+    account_path = f"{ACCOUNTS}/{{account_id}}"
+    for operation, request_model, response_model, conflicts in (
+        (
+            schema["paths"][account_path]["patch"],
+            "AccountCreateRequest",
+            "AccountResponse",
+            set(),
+        ),
+        *(
+            (
+                schema["paths"][f"{account_path}/{action}"]["post"],
+                "AccountLifecycleRequest",
+                "AccountLifecycleResponse",
+                {"409"},
+            )
+            for action in ("archive", "restore")
+        ),
+    ):
+        assert operation["security"] == post["security"]
+        assert operation["requestBody"]["required"] is True
+        assert operation["requestBody"]["content"]["application/json"]["schema"] == {
+            "$ref": f"#/components/schemas/{request_model}"
+        }
+        assert operation["responses"]["200"]["content"]["application/json"][
+            "schema"
+        ] == {"$ref": f"#/components/schemas/{response_model}"}
+        assert (
+            set(operation["responses"])
+            == {"200", "400", "401", "403", "404", "415", "422", "500"} | conflicts
+        )
+        assert {
+            field["name"] for field in operation["parameters"] if field["required"]
+        } == {"account_id", "Origin", "X-CSRF-Token"}
+    assert models["AccountLifecycleRequest"]["required"] == ["request_id"]
+    assert models["AccountLifecycleRequest"]["additionalProperties"] is False
+    assert (
+        models["AccountLifecycleRequest"]["properties"]["request_id"]["format"]
+        == "uuid"
+    )
+    assert set(models["AccountLifecycleResponse"]["required"]) == {
+        "account_id",
+        "archived_at",
     }

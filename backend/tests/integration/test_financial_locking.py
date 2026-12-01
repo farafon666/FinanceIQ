@@ -13,9 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from financeiq.db.locks import lock_financial_owner, lock_financial_rows
 from financeiq.db.session import transaction
+from financeiq.modules.accounts.service import change_account_archive
 from tests.support.financial import (
     accept_book,
-    archive_account,
     book,
     cancel,
     classify,
@@ -304,7 +304,18 @@ async def test_account_archive_and_confirm(
         stage = await book(connection, accept=False)
 
     async def archive(connection: AsyncConnection) -> None:
-        await archive_account(connection, stage)
+        await connection.execute(text("SET LOCAL TIME ZONE 'Asia/Kolkata'"))
+        async with AsyncSession(
+            bind=connection, join_transaction_mode="rollback_only"
+        ) as session:
+            archived_at = await change_account_archive(
+                session,
+                user_id=stage.owner,
+                account_id=stage.account,
+                request_id=uuid4(),
+                archive=True,
+            )
+            assert archived_at is not None
 
     async def confirm(connection: AsyncConnection) -> None:
         await accept_book(connection, stage)

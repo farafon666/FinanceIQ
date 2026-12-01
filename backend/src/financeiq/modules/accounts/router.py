@@ -12,6 +12,8 @@ from financeiq.api.origin import SameOriginRoute
 from financeiq.modules.accounts import service
 from financeiq.modules.accounts.schemas import (
     AccountCreateRequest,
+    AccountLifecycleRequest,
+    AccountLifecycleResponse,
     AccountListResponse,
     AccountResponse,
 )
@@ -34,6 +36,28 @@ _validation_error = {
     "model": ValidationErrorResponse,
     "description": "Invalid request fields",
 }
+_not_found = {"model": ErrorResponse, "description": "Account not found"}
+_write_errors = _session_errors | {
+    400: {"model": ErrorResponse, "description": "Invalid JSON"},
+    403: {"model": ErrorResponse, "description": "Origin or CSRF token rejected"},
+    415: {"model": ErrorResponse, "description": "Unsupported media type"},
+    422: _validation_error,
+}
+_write_headers = {
+    "parameters": [
+        {"name": name, "in": "header", "required": True, "schema": {"type": "string"}}
+        for name in ("Origin", CSRF_HEADER)
+    ]
+}
+_name_request = json_request_body(AccountCreateRequest) | _write_headers
+_lifecycle_request = json_request_body(AccountLifecycleRequest) | _write_headers
+_lifecycle_errors = _write_errors | {
+    404: _not_found,
+    409: {
+        "model": ErrorResponse,
+        "description": "Conflicting request ID or account state",
+    },
+}
 
 
 @router.get("", responses=_session_errors)
@@ -48,11 +72,7 @@ async def read_accounts(
 
 @router.get(
     "/{account_id}",
-    responses=_session_errors
-    | {
-        404: {"model": ErrorResponse, "description": "Account not found"},
-        422: _validation_error,
-    },
+    responses=_session_errors | {404: _not_found, 422: _validation_error},
 )
 async def read_account(
     account_id: UUID, current: CurrentSession, session: DatabaseSession
@@ -68,7 +88,7 @@ async def read_account(
 @router.post(
     "",
     status_code=201,
-    responses=_session_errors
+    responses=_write_errors
     | {
         201: {
             "description": "Account created",
@@ -76,23 +96,8 @@ async def read_account(
                 "Location": {"schema": {"type": "string", "format": "uri-reference"}}
             },
         },
-        400: {"model": ErrorResponse, "description": "Invalid JSON"},
-        403: {"model": ErrorResponse, "description": "Origin or CSRF token rejected"},
-        415: {"model": ErrorResponse, "description": "Unsupported media type"},
-        422: _validation_error,
     },
-    openapi_extra=json_request_body(AccountCreateRequest)
-    | {
-        "parameters": [
-            {
-                "name": name,
-                "in": "header",
-                "required": True,
-                "schema": {"type": "string"},
-            }
-            for name in ("Origin", CSRF_HEADER)
-        ]
-    },
+    openapi_extra=_name_request,
 )
 async def post_account(
     request: Request,
@@ -108,3 +113,80 @@ async def post_account(
         "read_account", account_id=account.id
     )
     return AccountResponse.model_validate(account)
+
+
+@router.patch(
+    "/{account_id}",
+    responses=_write_errors | {404: _not_found},
+    openapi_extra=_name_request,
+)
+async def patch_account_name(
+    account_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> AccountResponse:
+    payload = await read_json_model(request, AccountCreateRequest)
+    try:
+        account = await service.rename_account(
+            session, user_id=current.user_id, account_id=account_id, name=payload.name
+        )
+    except service.AccountNotFound:
+        raise HTTPException(status_code=404) from None
+    return AccountResponse.model_validate(account)
+
+
+async def _change_account_archive(
+    account_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+    *,
+    archive: bool,
+) -> AccountLifecycleResponse:
+    payload = await read_json_model(request, AccountLifecycleRequest)
+    try:
+        archived_at = await service.change_account_archive(
+            session,
+            user_id=current.user_id,
+            account_id=account_id,
+            request_id=payload.request_id,
+            archive=archive,
+        )
+    except service.AccountNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.AccountLifecycleConflict:
+        raise HTTPException(status_code=409) from None
+    return AccountLifecycleResponse(account_id=account_id, archived_at=archived_at)
+
+
+@router.post(
+    "/{account_id}/archive",
+    responses=_lifecycle_errors,
+    openapi_extra=_lifecycle_request,
+)
+async def post_account_archive(
+    account_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> AccountLifecycleResponse:
+    return await _change_account_archive(
+        account_id, request, current, session, archive=True
+    )
+
+
+@router.post(
+    "/{account_id}/restore",
+    responses=_lifecycle_errors,
+    openapi_extra=_lifecycle_request,
+)
+async def post_account_restore(
+    account_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> AccountLifecycleResponse:
+    return await _change_account_archive(
+        account_id, request, current, session, archive=False
+    )

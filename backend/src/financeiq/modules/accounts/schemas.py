@@ -1,10 +1,14 @@
-"""HTTP contracts for account creation and reads."""
+"""HTTP contracts for Accounts."""
 
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    return None if value is None else value.astimezone(UTC)
 
 
 class AccountCreateRequest(BaseModel):
@@ -27,6 +31,14 @@ class AccountCreateRequest(BaseModel):
         return name
 
 
+class AccountLifecycleRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    request_id: UUID = Field(
+        strict=False, description="Reuse this UUID to retry the same command."
+    )
+
+
 class AccountResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -36,10 +48,14 @@ class AccountResponse(BaseModel):
     created_at: AwareDatetime
     archived_at: AwareDatetime | None
 
-    @field_validator("created_at", "archived_at")
-    @classmethod
-    def _normalize_timestamp(cls, value: datetime | None) -> datetime | None:
-        return None if value is None else value.astimezone(UTC)
+    _normalize_timestamp = field_validator("created_at", "archived_at")(_as_utc)
+
+
+class AccountLifecycleResponse(BaseModel):
+    account_id: UUID
+    archived_at: AwareDatetime | None
+
+    _normalize_timestamp = field_validator("archived_at")(_as_utc)
 
 
 class AccountListResponse(BaseModel):

@@ -73,6 +73,8 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/auth/logout",
                         "/api/v1/accounts",
                         "/api/v1/accounts/{account_id}",
+                        "/api/v1/accounts/{account_id}/archive",
+                        "/api/v1/accounts/{account_id}/restore",
                     },
                 )
                 operation = schema["paths"]["/api/v1/health"]["get"]

@@ -21,7 +21,10 @@ from financeiq.core.config import ConfigurationError, load_settings
 from financeiq.db.errors import DATABASE_EXCEPTIONS, DatabaseError, finish_cleanup
 from financeiq.db.session import create_engine, create_session_factory
 from financeiq.modules.accounts.router import ACCOUNTS_PREFIX
-from financeiq.modules.accounts.schemas import AccountCreateRequest
+from financeiq.modules.accounts.schemas import (
+    AccountCreateRequest,
+    AccountLifecycleRequest,
+)
 from financeiq.modules.auth.cleanup import run_auth_cleanup
 from financeiq.modules.auth.router import AUTH_PREFIX
 from financeiq.modules.auth.schemas import TimezoneUpdateRequest
@@ -32,7 +35,11 @@ class _FinanceIQAPI(FastAPI):
         schema = super().openapi()
         # These handlers read their bodies after the access dependencies run.
         schemas = schema["components"]["schemas"]
-        for model in (TimezoneUpdateRequest, AccountCreateRequest):
+        for model in (
+            TimezoneUpdateRequest,
+            AccountCreateRequest,
+            AccountLifecycleRequest,
+        ):
             if model.__name__ not in schemas:
                 schemas[model.__name__] = model.model_json_schema()
         return schema
