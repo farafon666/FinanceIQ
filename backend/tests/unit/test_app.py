@@ -76,6 +76,10 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/accounts/{account_id}/archive",
                         "/api/v1/accounts/{account_id}/restore",
                         "/api/v1/accounts/{account_id}/balance-confirmations/{balance_date}",
+                        "/api/v1/accounts/{account_id}/history-confirmations",
+                        "/api/v1/accounts/{account_id}/history-confirmations/preview",
+                        "/api/v1/accounts/{account_id}/history-confirmations/{confirmation_id}",
+                        "/api/v1/accounts/{account_id}/history-confirmations/{confirmation_id}/revoke",
                     },
                 )
                 operation = schema["paths"]["/api/v1/health"]["get"]

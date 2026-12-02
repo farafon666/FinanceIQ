@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, date, datetime, tzinfo
 from hashlib import sha256
 from typing import Self
 from uuid import UUID, uuid4
@@ -12,13 +12,21 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from financeiq.db.session import transaction
 from financeiq.main import create_app
 from financeiq.modules.accounts import service as accounts_service
 from financeiq.modules.accounts.models import Account
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
-from tests.support.financial import archive_account, book, confirmation, transfer
+from tests.support.financial import (
+    archive_account,
+    book,
+    cancel,
+    classify,
+    confirmation,
+    transfer,
+)
 from tests.support.postgres import TestPostgres
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
@@ -111,6 +119,364 @@ async def _account_history(engine: AsyncEngine, owner: UUID) -> dict[str, object
                 "history_confirmations",
             )
         }
+
+
+async def _history_payload(
+    client: httpx.AsyncClient, path: str, start: str, end: str
+) -> dict[str, str | bool]:
+    bounds = {"start_date": start, "end_date": end}
+    preview = await client.get(f"{path}/preview", params=bounds)
+    assert preview.status_code == 200, preview.text
+    return bounds | {
+        "request_id": str(uuid4()),
+        "history_complete": True,
+        "observed_facts_digest": preview.json()["observed_facts_digest"],
+    }
+
+
+async def test_history_confirmation_lifecycle_and_owner_scope(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, other = account_clients
+    account = (await _create(client, "Synthetic")).headers["location"]
+    path = f"{account}/history-confirmations"
+    assert (
+        await _change(
+            client, "POST", f"{account}/archive", {"request_id": str(uuid4())}
+        )
+    ).status_code == 200
+    assert (await client.get(path)).json() == {"items": [], "next_cursor": None}
+    payload = await _history_payload(client, path, "2020-11-25", "2020-11-25")
+    initial = await _change(client, "POST", path, payload)
+    assert initial.status_code == 201, initial.text
+    assert initial.headers["cache-control"] == "no-store"
+    original = initial.json()
+    detail = initial.headers["location"]
+    assert detail == f"{path}/{original['confirmation_id']}"
+    assert (await client.get(detail)).json() == original | {
+        "revoked_at": None,
+        "revocation_reason": None,
+    }
+    assert (
+        await _change(client, "POST", path, payload | {"request_id": str(uuid4())})
+    ).status_code == 409
+    missing = (
+        f"{ACCOUNTS}/{uuid4()}/history-confirmations/{original['confirmation_id']}"
+    )
+    foreign = await other.get(detail)
+    assert foreign.status_code == 404
+    assert foreign.json() == (await other.get(missing)).json()
+    revoke = {"request_id": str(uuid4())}
+    assert (await _change(other, "POST", f"{detail}/revoke", revoke)).status_code == 404
+    assert (
+        await _change(
+            client, "POST", f"{detail}/revoke", {"request_id": payload["request_id"]}
+        )
+    ).status_code == 409
+    withdrawn = await _change(client, "POST", f"{detail}/revoke", revoke)
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert withdrawn.json()["revocation_reason"] == "user_revoked"
+    assert withdrawn.json()["revoked_at"].endswith("Z")
+    assert (await _change(client, "POST", f"{detail}/revoke", revoke)).json() == (
+        withdrawn.json()
+    )
+    assert (
+        await _change(client, "POST", f"{detail}/revoke", {"request_id": str(uuid4())})
+    ).status_code == 409
+    assert (await _change(client, "POST", path, payload)).json() == original
+    renewed = await _change(
+        client,
+        "POST",
+        path,
+        await _history_payload(client, path, "2020-11-25", "2020-11-25"),
+    )
+    assert renewed.status_code == 201, renewed.text
+    assert renewed.json()["confirmation_id"] != original["confirmation_id"]
+    assert (await client.get(detail)).json() == withdrawn.json()
+
+
+async def test_history_preview_pages_and_fact_changes(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = account_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    bounds = {"start_date": "2020-10-01", "end_date": "2020-10-01"}
+    async with financial_engine.begin() as connection:
+        source = await book(
+            connection, ("-100.00", "-5.25"), owner=owner, occurred_on="2020-10-01"
+        )
+    path = f"{ACCOUNTS}/{source.account}/history-confirmations"
+    preview = f"{path}/preview"
+    page_one = await client.get(preview, params=bounds | {"limit": 1})
+    assert page_one.status_code == 200, page_one.text
+    first = page_one.json()
+    assert len(first["items"]) == 1
+    cursor = first["next_cursor"]
+    assert cursor
+    params = bounds | {"limit": 1, "cursor": cursor}
+    page_two = await client.get(preview, params=params)
+    assert page_two.status_code == 200, page_two.text
+    second = page_two.json()
+    assert second["next_cursor"] is None
+    facts = first["items"] + second["items"]
+    assert [fact["id"] for fact in facts] == sorted(
+        (str(fact) for fact in source.facts), reverse=True
+    )
+    assert {fact["amount"] for fact in facts} == {"-100.00", "-5.25"}
+    assert {fact["occurred_on"] for fact in facts} == {"2020-10-01"}
+    canonical = {
+        "account_id": str(source.account),
+        "action_type": "confirm_history",
+        "user_id": str(owner),
+        "plan_version": 1,
+        "schema_version": 1,
+        **bounds,
+        "facts": [
+            {
+                "transaction_id": fact["id"],
+                "occurred_on": fact["occurred_on"],
+                "amount": fact["amount"],
+                "account_id": str(source.account),
+            }
+            for fact in facts
+        ],
+    }
+    digest = sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert first["observed_facts_digest"] == second["observed_facts_digest"] == digest
+    for denied in (
+        await client.get(preview, params=params | {"end_date": "2020-10-02"}),
+        await other.get(preview, params=params),
+        await client.get(path, params={"cursor": cursor}),
+        await client.get(preview, params=params | {"cursor": "!"}),
+        await client.get(preview, params=params | {"cursor": ""}),
+    ):
+        assert denied.status_code == 422
+        assert denied.json()["error"]["code"] == "invalid_cursor"
+        assert denied.json()["error"]["fields"] == [
+            {"location": "query", "path": ["cursor"], "code": "invalid_cursor"}
+        ]
+    assert (await other.get(preview, params=bounds)).status_code == 404
+
+    async with financial_engine.begin() as connection:
+        await classify(connection, source, source.facts[0])
+    assert (await client.get(preview, params=params)).json() == second
+    async with financial_engine.begin() as connection:
+        await book(
+            connection, owner=owner, account=source.account, occurred_on="2020-10-02"
+        )
+    assert (await client.get(preview, params=params)).status_code == 409
+    assert (await client.get(preview, params=bounds)).json()[
+        "observed_facts_digest"
+    ] == digest
+    payload: dict[str, str | bool] = {
+        **bounds,
+        "request_id": str(uuid4()),
+        "observed_facts_digest": digest,
+        "history_complete": True,
+    }
+    accepted = await _change(client, "POST", path, payload)
+    assert accepted.status_code == 201, accepted.text
+
+    async with financial_engine.begin() as connection:
+        late = await book(
+            connection, owner=owner, account=source.account, occurred_on="2020-10-01"
+        )
+    revoked = (await client.get(accepted.headers["location"])).json()
+    assert revoked["revocation_reason"] == "facts_added"
+    assert revoked["revoked_at"].endswith("Z")
+    assert (await _change(client, "POST", path, payload)).json() == accepted.json()
+    assert (
+        await _change(client, "POST", path, payload | {"request_id": str(uuid4())})
+    ).status_code == 409
+    replacement = await _change(
+        client,
+        "POST",
+        path,
+        await _history_payload(client, path, bounds["start_date"], bounds["end_date"]),
+    )
+    assert replacement.status_code == 201, replacement.text
+    async with financial_engine.begin() as connection:
+        await cancel(connection, late)
+    assert (await client.get(replacement.headers["location"])).json()[
+        "revocation_reason"
+    ] == "facts_removed"
+    assert (await client.get(preview, params=bounds)).json()[
+        "observed_facts_digest"
+    ] == digest
+    listing = (await client.get(path, params={"limit": 1})).json()
+    continuation = (
+        await client.get(path, params={"cursor": listing["next_cursor"]})
+    ).json()
+    assert continuation["next_cursor"] is None
+    assert {
+        item["revocation_reason"] for item in listing["items"] + continuation["items"]
+    } == {"facts_added", "facts_removed"}
+
+
+async def test_history_coverage_clips_merges_and_excludes_revoked(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = account_clients
+    account = (await _create(client, "Synthetic")).headers["location"]
+    path = f"{account}/history-confirmations"
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    other_owner = UUID((await other.get(f"{AUTH}/me")).json()["id"])
+    account_id = UUID(account.rsplit("/", 1)[-1])
+
+    async def coverage(owner_id: UUID) -> list[accounts_service.HistoryRange]:
+        async with AsyncSession(financial_engine) as session, transaction(session):
+            return await accounts_service.history_coverage(
+                session,
+                user_id=owner_id,
+                account_id=account_id,
+                bounds=accounts_service.HistoryRange(
+                    date(2020, 10, 2), date(2020, 10, 9)
+                ),
+            )
+
+    assert await coverage(owner) == []
+    created = []
+    for start, end in (
+        ("2020-10-01", "2020-10-03"),
+        ("2020-10-03", "2020-10-04"),
+        ("2020-10-05", "2020-10-06"),
+        ("2020-10-08", "2020-10-10"),
+    ):
+        response = await _change(
+            client, "POST", path, await _history_payload(client, path, start, end)
+        )
+        assert response.status_code == 201, response.text
+        created.append(response.headers["location"])
+    assert await coverage(other_owner) == []
+    first = accounts_service.HistoryRange(date(2020, 10, 2), date(2020, 10, 6))
+    last = accounts_service.HistoryRange(date(2020, 10, 8), date(2020, 10, 9))
+    assert await coverage(owner) == [first, last]
+    revoked = await _change(
+        client, "POST", created[1] + "/revoke", {"request_id": str(uuid4())}
+    )
+    assert revoked.status_code == 200, revoked.text
+    assert await coverage(owner) == [
+        accounts_service.HistoryRange(date(2020, 10, 2), date(2020, 10, 3)),
+        accounts_service.HistoryRange(date(2020, 10, 5), date(2020, 10, 6)),
+        last,
+    ]
+
+
+async def test_history_review_and_confirmation_use_current_profile_day(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = account_clients
+    account = (await _create(client, "Synthetic")).headers["location"]
+    path = f"{account}/history-confirmations"
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            assert tz == UTC
+            return cls(2026, 11, 25, 21, tzinfo=UTC)
+
+    monkeypatch.setattr(accounts_service, "datetime", FrozenDatetime)
+    bounds = {"start_date": "2026-11-25", "end_date": "2026-11-25"}
+    invalid = await client.get(f"{path}/preview", params=bounds)
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["fields"] == [
+        {"location": "query", "path": ["end_date"], "code": "invalid_value"}
+    ]
+    reversed_range = await client.get(
+        f"{path}/preview", params=bounds | {"start_date": "2026-11-26"}
+    )
+    assert reversed_range.status_code == 422
+    assert reversed_range.json()["error"]["fields"][0]["path"] == ["start_date"]
+    assert (
+        await _change(client, "PATCH", f"{AUTH}/me", {"timezone": "Europe/Saratov"})
+    ).status_code == 200
+    payload = await _history_payload(client, path, "2026-11-25", "2026-11-25")
+    assert (
+        await _change(client, "PATCH", f"{AUTH}/me", {"timezone": "UTC"})
+    ).status_code == 200
+    invalid = await _change(client, "POST", path, payload)
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["fields"] == [
+        {"location": "body", "path": ["end_date"], "code": "invalid_value"}
+    ]
+    assert (
+        await _change(client, "PATCH", f"{AUTH}/me", {"timezone": "Europe/Saratov"})
+    ).status_code == 200
+    accepted = await _change(client, "POST", path, payload)
+    assert accepted.status_code == 201, accepted.text
+    assert (
+        await _change(client, "PATCH", f"{AUTH}/me", {"timezone": "UTC"})
+    ).status_code == 200
+    assert (await _change(client, "POST", path, payload)).json() == accepted.json()
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_history_state_and_audit_roll_back_on_commit_failure(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    financial_migrator: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+    revoke: bool,
+) -> None:
+    client, _ = account_clients
+    account = (await _create(client, "Synthetic")).headers["location"]
+    path = f"{account}/history-confirmations"
+    payload = await _history_payload(client, path, "2020-10-01", "2020-10-01")
+    command = path
+    if revoke:
+        initial = await _change(client, "POST", path, payload)
+        assert initial.status_code == 201, initial.text
+        command = initial.headers["location"] + "/revoke"
+        payload = {"request_id": str(uuid4())}
+    before = (await client.get(path)).json()
+    async with financial_migrator.begin() as connection:
+        await connection.execute(
+            text("""
+                CREATE FUNCTION account_test_history_failure() RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$ BEGIN RAISE EXCEPTION 'private-history-test-marker'; END $$
+                """)
+        )
+        await connection.execute(
+            text("""
+                CREATE CONSTRAINT TRIGGER account_test_history_failure
+                AFTER INSERT OR UPDATE ON history_confirmations
+                DEFERRABLE INITIALLY DEFERRED
+                FOR EACH ROW EXECUTE FUNCTION account_test_history_failure()
+                """)
+        )
+    try:
+        with caplog.at_level("DEBUG"):
+            failed = await _change(client, "POST", command, payload)
+        assert failed.status_code == 500
+        assert failed.json()["error"]["code"] == "internal_error"
+        assert "private-history-test-marker" not in failed.text + caplog.text
+        assert (await client.get(path)).json() == before
+        async with financial_engine.connect() as connection:
+            assert (
+                await connection.scalar(
+                    text("SELECT count(*) FROM financial_actions WHERE request_id=:id"),
+                    {"id": UUID(str(payload["request_id"]))},
+                )
+                == 0
+            )
+    finally:
+        async with financial_migrator.begin() as connection:
+            await connection.execute(
+                text(
+                    "DROP TRIGGER account_test_history_failure ON history_confirmations"
+                )
+            )
+            await connection.execute(
+                text("DROP FUNCTION account_test_history_failure()")
+            )
+    retry = await _change(client, "POST", command, payload)
+    assert retry.status_code == (200 if revoke else 201), retry.text
 
 
 async def test_accounts_create_list_and_read_only_for_owner(

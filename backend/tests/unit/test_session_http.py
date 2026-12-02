@@ -19,6 +19,7 @@ LOGOUT = "/api/v1/auth/logout"
 ACCOUNTS = "/api/v1/accounts"
 ACCOUNT = f"{ACCOUNTS}/{UUID(int=3)}"
 BALANCE = f"{ACCOUNT}/balance-confirmations/2026-11-25"
+HISTORY = f"{ACCOUNT}/history-confirmations"
 COOKIE = "__Host-financeiq-session"
 ORIGIN = "https://test"
 SESSION_TOKEN = encode_token(b"s" * 32)
@@ -726,3 +727,92 @@ def test_openapi_describes_balance_confirmations(client: TestClient) -> None:
         assert models[model]["additionalProperties"] is False
         assert models[model]["properties"]["eod_balance"]["const"] is True
         assert models[model]["properties"]["balance"]["type"] == "string"
+
+
+@pytest.mark.parametrize("suffix", ["", f"/{UUID(int=4)}/revoke"])
+@pytest.mark.parametrize("stage", ["origin", "session", "csrf"])
+def test_history_write_checks_access_before_body(
+    client: TestClient, session_headers: dict[str, str], suffix: str, stage: str
+) -> None:
+    headers = {
+        "origin": session_headers | {"Origin": "https://elsewhere.test"},
+        "session": {"Origin": ORIGIN},
+        "csrf": session_headers,
+    }[stage]
+    response = client.send(
+        client.build_request(
+            "POST", HISTORY + suffix, headers=headers, content=UnreadableBody()
+        )
+    )
+    assert response.status_code == (401 if stage == "session" else 403)
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("start_date", "2020-1-01"),
+        ("end_date", "2026-02-29"),
+        ("observed_facts_digest", "A" * 64),
+        ("observed_facts_digest", "a" * 63),
+        ("history_complete", False),
+        ("history_complete", 1),
+        ("history_complete", "true"),
+    ],
+)
+def test_history_confirmation_rejects_invalid_values(
+    client: TestClient, session_headers: dict[str, str], field: str, value: object
+) -> None:
+    payload: dict[str, object] = {
+        "request_id": str(UUID(int=4)),
+        "start_date": "2020-01-01",
+        "end_date": "2020-01-02",
+        "observed_facts_digest": "a" * 64,
+        "history_complete": True,
+    }
+    payload[field] = value
+    response = client.post(
+        HISTORY,
+        headers=session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)},
+        json=payload,
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"location": "body", "path": [field], "code": "invalid_value"}
+    ]
+
+
+def test_openapi_describes_history_confirmations(client: TestClient) -> None:
+    schema = client.get("/api/v1/openapi.json").json()
+    base = f"{ACCOUNTS}/{{account_id}}/history-confirmations"
+    paths = schema["paths"]
+    assert set(paths[base]) == {"get", "post"}
+    assert set(paths[base + "/preview"]) == {"get"}
+    assert set(paths[base + "/{confirmation_id}"]) == {"get"}
+    assert set(paths[base + "/{confirmation_id}/revoke"]) == {"post"}
+    preview = paths[base + "/preview"]["get"]
+    assert {param["name"] for param in preview["parameters"]} == {
+        "account_id",
+        "start_date",
+        "end_date",
+        "limit",
+        "cursor",
+    }
+    create = paths[base]["post"]
+    assert "Location" in create["responses"]["201"]["headers"]
+    assert {param["name"] for param in create["parameters"]} == {
+        "account_id",
+        "Origin",
+        "X-CSRF-Token",
+    }
+    model = schema["components"]["schemas"]["HistoryConfirmationRequest"]
+    assert model["additionalProperties"] is False
+    assert set(model["required"]) == {
+        "request_id",
+        "start_date",
+        "end_date",
+        "observed_facts_digest",
+        "history_complete",
+    }
+    assert model["properties"]["history_complete"]["const"] is True
+    assert model["properties"]["observed_facts_digest"]["pattern"] == r"^[0-9a-f]{64}$"

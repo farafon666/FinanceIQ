@@ -5,14 +5,29 @@ from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import DateTime, func, insert, literal, select, update
+from sqlalchemy import (
+    DateTime,
+    Nullable,
+    Select,
+    func,
+    insert,
+    literal,
+    select,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
 
 from financeiq.db.financial_actions import FinancialAction
 from financeiq.db.locks import lock_financial_owner
-from financeiq.modules.accounts.models import Account, BalanceConfirmation
+from financeiq.modules.accounts.models import (
+    Account,
+    BalanceConfirmation,
+    HistoryConfirmation,
+)
 from financeiq.shared.financial_evidence import ActionEvidence
 
 
@@ -23,6 +38,17 @@ class ConfirmedBalance:
     balance_date: date
     balance: Decimal
     confirmed_at: datetime
+
+
+@dataclass(frozen=True)
+class ConfirmedHistory:
+    confirmation_id: UUID
+    account_id: UUID
+    start_date: date
+    end_date: date
+    confirmed_at: datetime
+    revoked_at: datetime | None
+    revocation_action_type: str | None
 
 
 class AccountRepository:
@@ -201,6 +227,131 @@ class AccountRepository:
                 BalanceConfirmation.account_id == account_id,
                 BalanceConfirmation.id == confirmation_id,
                 BalanceConfirmation.revocation_action_id.is_(None),
+            )
+            .values(revocation_action_id=action_id)
+        )
+
+    def _history_scope(self, account_id: UUID) -> ColumnElement[bool]:
+        confirmation = HistoryConfirmation
+        return (confirmation.user_id == self._user_id) & (
+            confirmation.account_id == account_id
+        )
+
+    def _history_with_actions(
+        self, account_id: UUID
+    ) -> Select[tuple[UUID, UUID, date, date, datetime, datetime | None, str | None]]:
+        confirmation = HistoryConfirmation
+        revocation = aliased(FinancialAction)
+        return (
+            select(
+                confirmation.id,
+                confirmation.account_id,
+                confirmation.start_date,
+                confirmation.end_date,
+                FinancialAction.created_at,
+                Nullable(revocation.created_at),
+                Nullable(revocation.action_type),
+            )
+            .join(
+                FinancialAction,
+                (FinancialAction.user_id == confirmation.user_id)
+                & (FinancialAction.id == confirmation.confirmation_action_id),
+            )
+            .outerjoin(
+                revocation,
+                (revocation.user_id == confirmation.user_id)
+                & (revocation.id == confirmation.revocation_action_id),
+            )
+            .where(self._history_scope(account_id))
+        )
+
+    async def get_history_confirmation(
+        self, account_id: UUID, confirmation_id: UUID
+    ) -> ConfirmedHistory | None:
+        statement = self._history_with_actions(account_id).where(
+            HistoryConfirmation.id == confirmation_id
+        )
+        row = (await self._session.execute(statement)).tuples().one_or_none()
+        return None if row is None else ConfirmedHistory(*row)
+
+    async def list_history_confirmations(
+        self, account_id: UUID, *, after: tuple[date, UUID] | None, limit: int
+    ) -> list[ConfirmedHistory]:
+        confirmation = HistoryConfirmation
+        statement = (
+            self._history_with_actions(account_id)
+            .order_by(confirmation.start_date.desc(), confirmation.id.desc())
+            .limit(limit)
+        )
+        if after is not None:
+            statement = statement.where(
+                tuple_(confirmation.start_date, confirmation.id) < after
+            )
+        rows = (await self._session.execute(statement)).tuples()
+        return [ConfirmedHistory(*row) for row in rows]
+
+    async def active_history_intervals(
+        self, account_id: UUID, start_date: date, end_date: date
+    ) -> list[tuple[date, date]]:
+        confirmation = HistoryConfirmation
+        statement = (
+            select(confirmation.start_date, confirmation.end_date)
+            .where(
+                self._history_scope(account_id),
+                confirmation.revocation_action_id.is_(None),
+                confirmation.start_date <= end_date,
+                confirmation.end_date >= start_date,
+            )
+            .order_by(confirmation.start_date, confirmation.end_date)
+        )
+        rows = (await self._session.execute(statement)).tuples()
+        return [(start, end) for start, end in rows]
+
+    async def has_active_history_confirmation(
+        self, account_id: UUID, start_date: date, end_date: date
+    ) -> bool:
+        confirmation = HistoryConfirmation
+        active = select(confirmation.id).where(
+            self._history_scope(account_id),
+            confirmation.start_date == start_date,
+            confirmation.end_date == end_date,
+            confirmation.revocation_action_id.is_(None),
+        )
+        return bool(await self._session.scalar(select(active.exists())))
+
+    async def insert_history_confirmation(
+        self,
+        *,
+        confirmation_id: UUID,
+        account_id: UUID,
+        start_date: date,
+        end_date: date,
+        facts_version: int,
+        facts_digest: bytes,
+        action_id: UUID,
+    ) -> None:
+        await self._session.execute(
+            insert(HistoryConfirmation).values(
+                id=confirmation_id,
+                user_id=self._user_id,
+                account_id=account_id,
+                start_date=start_date,
+                end_date=end_date,
+                observed_facts_version=facts_version,
+                observed_facts_digest=facts_digest,
+                confirmation_action_id=action_id,
+            )
+        )
+
+    async def revoke_history_confirmation(
+        self, account_id: UUID, confirmation_id: UUID, *, action_id: UUID
+    ) -> None:
+        await self._session.execute(
+            update(HistoryConfirmation)
+            .where(
+                self._history_scope(account_id),
+                HistoryConfirmation.id == confirmation_id,
+                HistoryConfirmation.revocation_action_id.is_(None),
             )
             .values(revocation_action_id=action_id)
         )

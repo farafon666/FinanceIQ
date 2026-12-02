@@ -73,7 +73,7 @@ class AccountListResponse(BaseModel):
     items: list[AccountResponse]
 
 
-def _parse_balance_date(value: object) -> date:
+def _parse_calendar_date(value: object) -> date:
     if isinstance(value, str):
         try:
             day = date.fromisoformat(value)
@@ -91,7 +91,8 @@ def _require_eod_consent(value: object) -> Literal[True]:
     return True
 
 
-BalanceDate = Annotated[date, BeforeValidator(_parse_balance_date)]
+CalendarDate = Annotated[date, BeforeValidator(_parse_calendar_date)]
+BalanceDate = CalendarDate
 
 
 class BalanceConfirmationRequest(AccountLifecycleRequest):
@@ -122,3 +123,66 @@ class BalanceConfirmationResponse(BaseModel):
     @field_serializer("balance")
     def _serialize_balance(self, value: Decimal) -> str:
         return format_money(value)
+
+
+HistoryDigest = Annotated[
+    str, Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+]
+
+
+def _require_history_consent(value: object) -> Literal[True]:
+    if value is not True:
+        raise ValueError("The history comparison with the statement must be confirmed.")
+    return True
+
+
+class HistoryConfirmationRequest(AccountLifecycleRequest):
+    start_date: CalendarDate
+    end_date: CalendarDate
+    observed_facts_digest: HistoryDigest
+    history_complete: Annotated[
+        Literal[True], BeforeValidator(_require_history_consent)
+    ]
+
+
+class HistoryConfirmationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    confirmation_id: UUID
+    account_id: UUID
+    start_date: date
+    end_date: date
+    confirmed_at: AwareDatetime
+
+    _normalize_timestamp = field_validator("confirmed_at")(_as_utc)
+
+
+class HistoryConfirmationDetail(HistoryConfirmationResponse):
+    revoked_at: AwareDatetime | None
+    revocation_reason: Literal["user_revoked", "facts_added", "facts_removed"] | None
+
+    _normalize_revoked_at = field_validator("revoked_at")(_as_utc)
+
+
+class HistoryConfirmationList(BaseModel):
+    items: list[HistoryConfirmationDetail]
+    next_cursor: str | None
+
+
+class HistoryFactResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    occurred_on: date
+    amount: Decimal
+    description: str
+
+    @field_serializer("amount")
+    def _serialize_amount(self, amount: Decimal) -> str:
+        return format_money(amount)
+
+
+class HistoryPreviewResponse(BaseModel):
+    items: list[HistoryFactResponse]
+    next_cursor: str | None
+    observed_facts_digest: HistoryDigest

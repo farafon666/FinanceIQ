@@ -26,6 +26,7 @@ from financeiq.modules.accounts.schemas import (
     AccountLifecycleRequest,
     BalanceConfirmationRequest,
     BalanceCorrectionRequest,
+    HistoryConfirmationRequest,
 )
 from financeiq.modules.auth.cleanup import run_auth_cleanup
 from financeiq.modules.auth.router import AUTH_PREFIX
@@ -43,6 +44,7 @@ class _FinanceIQAPI(FastAPI):
             AccountLifecycleRequest,
             BalanceConfirmationRequest,
             BalanceCorrectionRequest,
+            HistoryConfirmationRequest,
         ):
             if model.__name__ not in schemas:
                 schemas[model.__name__] = model.model_json_schema()

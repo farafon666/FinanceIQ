@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import SecretStr
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.engine import Dialect, ExceptionContext
 from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.ext.asyncio import (
@@ -127,10 +127,16 @@ async def session_scope(
 
 
 @asynccontextmanager
-async def transaction(session: AsyncSession) -> AsyncIterator[None]:
+async def transaction(
+    session: AsyncSession, *, read_only_snapshot: bool = False
+) -> AsyncIterator[None]:
     """The outer service owns one commit; any failure rolls back without retry."""
     try:
         unit = await session.begin()
+        if read_only_snapshot:
+            await session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            )
         yield
         await unit.commit()
     except BaseException as error:

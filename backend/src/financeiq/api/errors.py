@@ -39,7 +39,9 @@ class ErrorResponse(BaseModel):
 class ValidationField(BaseModel):
     location: Literal["body", "query", "path", "header"]
     path: list[str | int]
-    code: Literal["required", "invalid_type", "invalid_value", "unknown_field"]
+    code: Literal[
+        "required", "invalid_type", "invalid_value", "unknown_field", "invalid_cursor"
+    ]
 
 
 class ValidationErrorBody(ErrorBody):
@@ -53,6 +55,11 @@ class ValidationErrorResponse(BaseModel):
 class AuthenticationRequired(HTTPException):
     def __init__(self) -> None:
         super().__init__(status_code=401)
+
+
+class InvalidCursor(RequestValidationError):
+    def __init__(self) -> None:
+        super().__init__([{"type": "invalid_cursor", "loc": ("query", "cursor")}])
 
 
 def error_response(
@@ -114,8 +121,16 @@ async def request_validation_error_handler(
         if kind == "json_invalid":
             return error_response(400)
         location, *path = issue["loc"]
-        code: Literal["required", "invalid_type", "invalid_value", "unknown_field"]
-        if kind == "missing":
+        code: Literal[
+            "required",
+            "invalid_type",
+            "invalid_value",
+            "unknown_field",
+            "invalid_cursor",
+        ]
+        if kind == "invalid_cursor":
+            code = "invalid_cursor"
+        elif kind == "missing":
             code = "required"
         elif kind == "extra_forbidden":
             code = "unknown_field"
@@ -126,6 +141,8 @@ async def request_validation_error_handler(
             code = "invalid_value"
         fields.append(ValidationField(location=location, path=path, code=code))
     code_422, message = _ERRORS[422]
+    if isinstance(error, InvalidCursor):
+        code_422 = "invalid_cursor"
     body = ValidationErrorResponse(
         error=ValidationErrorBody(code=code_422, message=message, fields=fields)
     )

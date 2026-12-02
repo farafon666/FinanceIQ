@@ -13,7 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from financeiq.db.locks import lock_financial_owner, lock_financial_rows
 from financeiq.db.session import transaction
-from financeiq.modules.accounts.service import change_account_archive
+from financeiq.modules.accounts.service import (
+    HistoryConflict,
+    HistoryRange,
+    change_account_archive,
+    confirm_history,
+    review_history,
+)
 from tests.support.financial import (
     accept_book,
     book,
@@ -393,41 +399,96 @@ async def test_staging_cleanup_and_confirm(
 async def test_completeness_and_change_to_the_reviewed_set(
     financial_engine: AsyncEngine, confirm_first: bool, exclude_fact: bool
 ) -> None:
+    day = date(2020, 10, 1)
+    ranges = (
+        HistoryRange(day, day),
+        HistoryRange(date(2020, 9, 30), date(2020, 10, 2)),
+    )
     async with financial_engine.begin() as connection:
-        value = await book(connection, accept=exclude_fact)
-
-    async def reviewed_facts(connection: AsyncConnection) -> tuple[UUID, ...]:
-        facts = await connection.scalars(
-            text(
-                "SELECT id FROM transactions WHERE user_id=:owner AND account_id=:account "
-                "AND occurred_on=:day AND cancelled_by_id IS NULL ORDER BY id"
-            ),
-            {"owner": value.owner, "account": value.account, "day": date(2026, 10, 1)},
+        value = await book(connection, accept=exclude_fact, occurred_on=day.isoformat())
+        anchor = await confirmation(
+            connection, value, balance=True, start=day.isoformat()
         )
-        return tuple(facts)
-
-    async with financial_engine.connect() as connection:
-        preview = await reviewed_facts(connection)
+        unaffected = await confirmation(
+            connection, value, start="2020-10-03", end="2020-10-03"
+        )
+    async with AsyncSession(financial_engine) as session:
+        reviews = [
+            await review_history(
+                session,
+                user_id=value.owner,
+                account_id=value.account,
+                bounds=bounds,
+                page_size=1,
+                position=None,
+            )
+            for bounds in ranges
+        ]
 
     async def confirm(connection: AsyncConnection) -> None:
-        await take_root(connection, value.owner)
-        if await reviewed_facts(connection) == preview:
-            await confirmation(connection, value)
+        async with AsyncSession(
+            bind=connection, join_transaction_mode="rollback_only"
+        ) as session:
+            for bounds, review in zip(ranges, reviews, strict=True):
+                if not confirm_first:
+                    with pytest.raises(HistoryConflict):
+                        await confirm_history(
+                            session,
+                            user_id=value.owner,
+                            account_id=value.account,
+                            request_id=uuid4(),
+                            bounds=bounds,
+                            observed_facts_digest=review.facts_digest,
+                        )
+                    return
+                await confirm_history(
+                    session,
+                    user_id=value.owner,
+                    account_id=value.account,
+                    request_id=uuid4(),
+                    bounds=bounds,
+                    observed_facts_digest=review.facts_digest,
+                )
 
     async def change(connection: AsyncConnection) -> None:
         if exclude_fact:
             await cancel(connection, value)
         else:
-            await accept_book(connection, value)
+            await accept_book(connection, value, occurred_on=day.isoformat())
 
     first, second = (confirm, change) if confirm_first else (change, confirm)
     assert await race(financial_engine, first, second) is None
     async with financial_engine.connect() as connection:
-        assert await reviewed_facts(connection) == (() if exclude_fact else value.facts)
-        active = await connection.scalars(
-            text("SELECT revocation_action_id IS NULL FROM history_confirmations")
+        facts = await connection.scalars(
+            text(
+                "SELECT id FROM transactions WHERE user_id=:owner AND account_id=:account "
+                "AND occurred_on=:day AND cancelled_by_id IS NULL"
+            ),
+            {"owner": value.owner, "account": value.account, "day": day},
         )
-        assert active.all() == ([False] if confirm_first else [])
+        assert tuple(facts) == (() if exclude_fact else value.facts)
+        intervals = await connection.execute(
+            text("""
+                SELECT h.id, a.action_type
+                FROM history_confirmations h
+                LEFT JOIN financial_actions a ON a.id=h.revocation_action_id
+                """)
+        )
+        revocations = dict(intervals.tuples().all())
+        assert revocations.pop(unaffected) is None
+        expected_reason = "import_cancel" if exclude_fact else "import_confirm"
+        assert list(revocations.values()) == (
+            [expected_reason] * 2 if confirm_first else []
+        )
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT revocation_action_id IS NULL FROM balance_confirmations WHERE id=:id"
+                ),
+                {"id": anchor},
+            )
+            is True
+        )
 
 
 async def test_root_is_scoped_and_compatible_with_reads(
