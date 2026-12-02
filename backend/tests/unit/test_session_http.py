@@ -18,6 +18,7 @@ ME = "/api/v1/auth/me"
 LOGOUT = "/api/v1/auth/logout"
 ACCOUNTS = "/api/v1/accounts"
 ACCOUNT = f"{ACCOUNTS}/{UUID(int=3)}"
+BALANCE = f"{ACCOUNT}/balance-confirmations/2026-11-25"
 COOKIE = "__Host-financeiq-session"
 ORIGIN = "https://test"
 SESSION_TOKEN = encode_token(b"s" * 32)
@@ -581,3 +582,147 @@ def test_openapi_describes_accounts(client: TestClient) -> None:
         "account_id",
         "archived_at",
     }
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize("stage", ["origin", "session", "csrf"])
+def test_balance_write_checks_access_before_body(
+    client: TestClient, session_headers: dict[str, str], method: str, stage: str
+) -> None:
+    headers = {
+        "origin": session_headers | {"Origin": "https://elsewhere.test"},
+        "session": {"Origin": ORIGIN},
+        "csrf": session_headers,
+    }[stage]
+    response = client.send(
+        client.build_request(method, BALANCE, headers=headers, content=UnreadableBody())
+    )
+    assert response.status_code == (401 if stage == "session" else 403)
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("balance", 1.23),
+        ("balance", "1.231"),
+        ("balance", "-1.231"),
+        ("balance", "10000000000000000.00"),
+        ("balance", "-10000000000000000.00"),
+        ("balance", "1e0"),
+        ("balance", "+1"),
+        ("balance", " 1"),
+        ("balance", "1,23"),
+        ("balance", "１"),
+        ("balance", "NaN"),
+        ("balance", "Infinity"),
+        ("eod_balance", False),
+        ("eod_balance", 1),
+        ("eod_balance", "true"),
+    ],
+)
+def test_balance_write_rejects_invalid_values(
+    client: TestClient, session_headers: dict[str, str], field: str, value: object
+) -> None:
+    payload: dict[str, object] = {
+        "request_id": str(UUID(int=4)),
+        "balance": "1.23",
+        "eod_balance": True,
+    }
+    payload[field] = value
+    response = client.post(
+        BALANCE,
+        headers=session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)},
+        json=payload,
+    )
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert [(item["location"], item["path"]) for item in error["fields"]] == [
+        ("body", [field])
+    ]
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("value", ["2026-02-29", "20261125", "2026-1-25", "0"])
+def test_balance_read_rejects_invalid_calendar_date(
+    client: TestClient, session_headers: dict[str, str], value: str
+) -> None:
+    response = client.get(
+        f"{ACCOUNT}/balance-confirmations/{value}", headers=session_headers
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"location": "path", "path": ["balance_date"], "code": "invalid_value"}
+    ]
+
+
+def test_balance_correction_requires_the_version_and_explicit_consent(
+    client: TestClient, session_headers: dict[str, str]
+) -> None:
+    response = client.patch(
+        BALANCE,
+        headers=session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)},
+        json={"request_id": str(UUID(int=4)), "balance": "1.23"},
+    )
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert error["fields"] == [
+        {"location": "body", "path": [field], "code": "required"}
+        for field in ("eod_balance", "expected_confirmation_id")
+    ]
+
+
+def test_openapi_describes_balance_confirmations(client: TestClient) -> None:
+    schema = client.get("/api/v1/openapi.json").json()
+    operations = schema["paths"][
+        f"{ACCOUNTS}/{{account_id}}/balance-confirmations/{{balance_date}}"
+    ]
+    assert set(operations) == {"get", "post", "patch"}
+    models = schema["components"]["schemas"]
+    read = operations["get"]
+    assert set(read["responses"]) == {"200", "401", "404", "422", "500"}
+    assert {
+        field["name"]: field["schema"]["format"] for field in read["parameters"]
+    } == {
+        "account_id": "uuid",
+        "balance_date": "date",
+    }
+    assert models["BalanceConfirmationResponse"]["properties"]["balance"]["type"] == (
+        "string"
+    )
+    assert "Location" in operations["post"]["responses"]["201"]["headers"]
+    for method, status, model in (
+        ("post", "201", "BalanceConfirmationRequest"),
+        ("patch", "200", "BalanceCorrectionRequest"),
+    ):
+        operation = operations[method]
+        assert operation["security"] == read["security"]
+        assert set(operation["responses"]) == {
+            status,
+            "400",
+            "401",
+            "403",
+            "404",
+            "409",
+            "415",
+            "422",
+            "500",
+        }
+        assert {field["name"] for field in operation["parameters"]} == {
+            "account_id",
+            "balance_date",
+            "Origin",
+            "X-CSRF-Token",
+        }
+        assert operation["requestBody"]["content"]["application/json"]["schema"] == {
+            "$ref": f"#/components/schemas/{model}"
+        }
+        required = {"request_id", "balance", "eod_balance"}
+        if method == "patch":
+            required.add("expected_confirmation_id")
+        assert set(models[model]["required"]) == required
+        assert models[model]["additionalProperties"] is False
+        assert models[model]["properties"]["eod_balance"]["const"] is True
+        assert models[model]["properties"]["balance"]["type"] == "string"

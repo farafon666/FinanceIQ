@@ -116,6 +116,12 @@ async def update_user_timezone(
     return result.tuples().one_or_none()
 
 
+async def find_user_timezone(session: AsyncSession, user_id: UUID) -> str:
+    return (
+        await session.scalars(select(User.timezone).where(User.id == user_id))
+    ).one()
+
+
 async def revoke_auth_session(session: AsyncSession, session_id: UUID) -> bool:
     locked_id = await session.scalar(
         select(AuthSession.id)

@@ -2,9 +2,10 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Mapping
+from datetime import UTC, datetime, tzinfo
 from hashlib import sha256
+from typing import Self
 from uuid import UUID, uuid4
 
 import httpx
@@ -14,6 +15,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from financeiq.main import create_app
+from financeiq.modules.accounts import service as accounts_service
 from financeiq.modules.accounts.models import Account
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
 from tests.support.financial import archive_account, book, confirmation, transfer
@@ -77,10 +79,13 @@ async def _create(client: httpx.AsyncClient, name: str) -> httpx.Response:
 
 
 async def _change(
-    client: httpx.AsyncClient, method: str, path: str, payload: dict[str, str]
+    client: httpx.AsyncClient, method: str, path: str, payload: Mapping[str, str | bool]
 ) -> httpx.Response:
     return await client.request(
-        method, path, json=payload, headers={CSRF_HEADER: client.cookies[CSRF_COOKIE]}
+        method,
+        path,
+        json=dict(payload),
+        headers={CSRF_HEADER: client.cookies[CSRF_COOKIE]},
     )
 
 
@@ -503,3 +508,313 @@ async def test_account_transition_and_evidence_roll_back_on_commit_failure(
         client, "POST", f"{path}/{action}", {"request_id": str(request_id)}
     )
     assert retry.status_code == 200
+
+
+def _balance_payload(balance: str) -> dict[str, str | bool]:
+    return {"request_id": str(uuid4()), "balance": balance, "eod_balance": True}
+
+
+async def test_balance_confirmation_preserves_history_and_replays_original_result(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = account_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        source = await book(connection, owner=owner)
+        await confirmation(connection, source)
+
+    account = f"{ACCOUNTS}/{source.account}"
+    path = f"{account}/balance-confirmations/2020-11-25"
+    missing = f"{ACCOUNTS}/{uuid4()}/balance-confirmations/2020-11-25"
+    before = await _account_history(financial_engine, owner)
+    absent = await client.get(path)
+    assert absent.status_code == 404
+    payload = _balance_payload("-9999999999999999.990")
+    response = await _change(client, "POST", path, payload)
+    assert response.status_code == 201, response.text
+    assert response.headers["location"] == path
+    assert response.headers["cache-control"] == "no-store"
+    original = response.json()
+    assert original == {
+        "confirmation_id": original["confirmation_id"],
+        "account_id": str(source.account),
+        "balance_date": "2020-11-25",
+        "balance": "-9999999999999999.99",
+        "confirmed_at": original["confirmed_at"],
+    }
+    assert original["confirmed_at"].endswith("Z")
+    assert (await client.get(path)).json() == original
+
+    assert (
+        await _change(client, "POST", path, _balance_payload("0"))
+    ).status_code == 409
+    edit = _balance_payload("-0.000") | {
+        "expected_confirmation_id": original["confirmation_id"]
+    }
+    wrong_date = f"{account}/balance-confirmations/2020-11-24"
+    absent_patch = await _change(client, "PATCH", wrong_date, edit)
+    assert absent_patch.status_code == 404
+    assert absent_patch.json() == absent.json()
+    for method, data in (("POST", payload), ("PATCH", edit)):
+        foreign = await _change(other, method, path, data)
+        nonexistent = await _change(other, method, missing, data)
+        assert foreign.status_code == nonexistent.status_code == 404
+        assert foreign.json() == nonexistent.json() == absent.json()
+    assert (
+        (await other.get(path)).json()
+        == (await other.get(missing)).json()
+        == absent.json()
+    )
+
+    archive = {"request_id": str(uuid4())}
+    assert (
+        await _change(client, "POST", f"{account}/archive", archive)
+    ).status_code == 200
+    archive_collision = await _change(
+        client, "POST", wrong_date, payload | {"request_id": archive["request_id"]}
+    )
+    assert archive_collision.status_code == 409
+    archived_create = await _change(
+        client, "POST", wrong_date, _balance_payload("1.230")
+    )
+    assert archived_create.status_code == 201
+    assert archived_create.json()["balance"] == "1.23"
+
+    corrected = await _change(client, "PATCH", path, edit)
+    assert corrected.status_code == 200, corrected.text
+    zero = corrected.json()
+    assert zero["balance"] == "0.00"
+    assert zero["confirmation_id"] != original["confirmation_id"]
+    stale = await _change(client, "PATCH", path, edit | {"request_id": str(uuid4())})
+    assert stale.status_code == 409
+    latest = await _change(
+        client,
+        "PATCH",
+        path,
+        _balance_payload("9999999999999999.99")
+        | {"expected_confirmation_id": zero["confirmation_id"]},
+    )
+    assert latest.status_code == 200
+    assert latest.json()["balance"] == "9999999999999999.99"
+    assert (await client.get(path)).json() == latest.json()
+
+    replay = await _change(
+        client, "POST", path, payload | {"balance": original["balance"]}
+    )
+    assert replay.status_code == 201
+    assert replay.headers["location"] == path
+    assert replay.json() == original
+    replay = await _change(client, "PATCH", path, edit | {"balance": "0"})
+    assert replay.status_code == 200
+    assert replay.json() == zero
+    changed_payloads = (
+        ("POST", path, payload | {"balance": "123"}),
+        ("POST", wrong_date, payload),
+        ("PATCH", path, edit | {"expected_confirmation_id": zero["confirmation_id"]}),
+        ("POST", path, payload | {"request_id": edit["request_id"], "balance": "0"}),
+        ("POST", f"{account}/restore", {"request_id": payload["request_id"]}),
+    )
+    for method, target, data in changed_payloads:
+        assert (await _change(client, method, target, data)).status_code == 409
+    assert (await client.get(path)).json() == latest.json()
+
+    after = await _account_history(financial_engine, owner)
+    before.pop("balance_confirmations")
+    after.pop("balance_confirmations")
+    assert after == before
+    async with financial_engine.connect() as connection:
+        stored = (
+            (
+                await connection.execute(
+                    text("""
+                    SELECT b.id, b.balance, a.created_at, a.details,
+                           r.reason_code, r.reason, r.details AS revocation
+                    FROM balance_confirmations b
+                    JOIN financial_actions a ON a.user_id=b.user_id AND a.id=b.confirmation_action_id
+                    LEFT JOIN financial_actions r ON r.user_id=b.user_id AND r.id=b.revocation_action_id
+                    WHERE b.user_id=:owner AND b.account_id=:account AND b.balance_date=DATE '2020-11-25'
+                    """),
+                    {"owner": owner, "account": source.account},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert len(stored) == 3
+    by_id = {str(row["id"]): row for row in stored}
+    for result in (original, zero, latest.json()):
+        row = by_id[result["confirmation_id"]]
+        assert str(row["balance"]) == result["balance"]
+        assert row["created_at"] == datetime.fromisoformat(result["confirmed_at"])
+        plan = row["details"]["accepted_plan"]
+        assert plan["consents"] == ["eod_balance"]
+        assert plan["parameters"]["balance"] == result["balance"]
+    for revoked, replacement in ((original, zero), (zero, latest.json())):
+        row = by_id[revoked["confirmation_id"]]
+        assert row["reason_code"] == "balance_corrected"
+        assert row["reason"]
+        assert row["revocation"]["accepted_plan"]["parameters"] == {
+            "confirmation_id": revoked["confirmation_id"],
+            "replacement_confirmation_id": replacement["confirmation_id"],
+        }
+    assert by_id[latest.json()["confirmation_id"]]["revocation"] is None
+
+
+async def test_confirmed_balance_uses_completed_day_in_current_profile_zone(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = account_clients
+    account = (await _create(client, "Synthetic")).headers["location"]
+    path = f"{account}/balance-confirmations/2026-11-25"
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            assert tz == UTC
+            return cls(2026, 11, 25, 21, tzinfo=UTC)
+
+    monkeypatch.setattr(accounts_service, "datetime", FrozenDatetime)
+    payload = _balance_payload("10")
+    invalid = {"location": "path", "path": ["balance_date"], "code": "invalid_value"}
+    response = await _change(client, "POST", path, payload)
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [invalid]
+    zone = await _change(client, "PATCH", f"{AUTH}/me", {"timezone": "Europe/Saratov"})
+    assert zone.status_code == 200
+    response = await _change(client, "POST", path, payload)
+    assert response.status_code == 201
+    original = response.json()
+    for day in ("2026-11-26", "2026-11-27"):
+        response = await _change(
+            client,
+            "POST",
+            f"{account}/balance-confirmations/{day}",
+            _balance_payload("10"),
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["fields"] == [invalid]
+    zone = await _change(client, "PATCH", f"{AUTH}/me", {"timezone": "UTC"})
+    assert zone.status_code == 200
+    response = await _change(
+        client,
+        "PATCH",
+        path,
+        _balance_payload("20")
+        | {"expected_confirmation_id": original["confirmation_id"]},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [invalid]
+    assert (await client.get(path)).json() == original
+    replay = await _change(client, "POST", path, payload)
+    assert replay.status_code == 201 and replay.json() == original
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize("same_request", [True, False])
+async def test_parallel_balance_writes_are_serialized(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    method: str,
+    same_request: bool,
+) -> None:
+    client, _ = account_clients
+    account = (await _create(client, "Synthetic")).headers["location"]
+    path = f"{account}/balance-confirmations/2020-11-25"
+    payload = _balance_payload("10")
+    success = 201 if method == "POST" else 200
+    if method == "PATCH":
+        original = await _change(client, "POST", path, _balance_payload("15"))
+        assert original.status_code == 201
+        payload["expected_confirmation_id"] = original.json()["confirmation_id"]
+    first, second = await asyncio.gather(
+        _change(client, method, path, payload),
+        _change(
+            client,
+            method,
+            path,
+            payload if same_request else payload | {"request_id": str(uuid4())},
+        ),
+    )
+    if same_request:
+        assert first.status_code == second.status_code == success
+        assert first.json() == second.json()
+    else:
+        assert sorted((first.status_code, second.status_code)) == [success, 409]
+    async with financial_engine.connect() as connection:
+        assert (
+            await connection.execute(
+                text("""
+            SELECT count(*), count(*) FILTER (WHERE revocation_action_id IS NULL)
+            FROM balance_confirmations
+            """)
+            )
+        ).one() == (1 if method == "POST" else 2, 1)
+
+
+async def test_balance_correction_rolls_back_both_actions_on_commit_failure(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    financial_migrator: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, _ = account_clients
+    account = (await _create(client, "Synthetic")).headers["location"]
+    path = f"{account}/balance-confirmations/2020-11-25"
+    initial = await _change(client, "POST", path, _balance_payload("15"))
+    assert initial.status_code == 201
+    original = initial.json()
+    payload = _balance_payload("9876543210.12") | {
+        "expected_confirmation_id": original["confirmation_id"]
+    }
+    async with financial_migrator.begin() as connection:
+        await connection.execute(
+            text("""
+            CREATE FUNCTION account_test_balance_failure() RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$ BEGIN RAISE EXCEPTION 'private-balance-correction-marker'; END $$
+            """)
+        )
+        await connection.execute(
+            text("""
+            CREATE CONSTRAINT TRIGGER account_test_balance_failure
+            AFTER INSERT ON balance_confirmations DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION account_test_balance_failure()
+            """)
+        )
+    try:
+        with caplog.at_level("DEBUG"):
+            failed = await _change(client, "PATCH", path, payload)
+        assert failed.status_code == 500
+        assert failed.json()["error"]["code"] == "internal_error"
+        assert failed.headers["cache-control"] == "no-store"
+        assert "database_error" in caplog.text
+        for marker in ("private-balance-correction-marker", "9876543210.12"):
+            assert marker not in failed.text + caplog.text
+        assert (await client.get(path)).json() == original
+        async with financial_engine.connect() as connection:
+            assert (
+                await connection.scalars(
+                    text("SELECT action_type FROM financial_actions")
+                )
+            ).all() == ["confirm_balance"]
+            assert (
+                await connection.scalar(
+                    text("SELECT count(*) FROM balance_confirmations")
+                )
+                == 1
+            )
+    finally:
+        async with financial_migrator.begin() as connection:
+            await connection.execute(
+                text(
+                    "DROP TRIGGER account_test_balance_failure ON balance_confirmations"
+                )
+            )
+            await connection.execute(
+                text("DROP FUNCTION account_test_balance_failure()")
+            )
+    retry = await _change(client, "PATCH", path, payload)
+    assert retry.status_code == 200
+    assert retry.json()["balance"] == "9876543210.12"

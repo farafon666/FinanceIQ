@@ -1,6 +1,8 @@
 """Account persistence for one verified owner in the caller's transaction."""
 
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import DateTime, func, insert, literal, select, update
@@ -10,8 +12,17 @@ from sqlalchemy.sql import ColumnElement
 
 from financeiq.db.financial_actions import FinancialAction
 from financeiq.db.locks import lock_financial_owner
-from financeiq.modules.accounts.models import Account
+from financeiq.modules.accounts.models import Account, BalanceConfirmation
 from financeiq.shared.financial_evidence import ActionEvidence
+
+
+@dataclass(frozen=True)
+class ConfirmedBalance:
+    confirmation_id: UUID
+    account_id: UUID
+    balance_date: date
+    balance: Decimal
+    confirmed_at: datetime
 
 
 class AccountRepository:
@@ -95,7 +106,7 @@ class AccountRepository:
         )
         return (await self._session.scalars(statement)).one_or_none()
 
-    async def record_lifecycle_action(
+    async def record_action(
         self,
         *,
         request_id: UUID,
@@ -103,9 +114,12 @@ class AccountRepository:
         schema_version: int,
         plan_digest: bytes,
         evidence: ActionEvidence,
-    ) -> None:
-        await self._session.execute(
-            insert(FinancialAction).values(
+        reason_code: str | None = None,
+        reason: str | None = None,
+    ) -> UUID:
+        statement = (
+            insert(FinancialAction)
+            .values(
                 user_id=self._user_id,
                 request_id=request_id,
                 action_type=evidence.accepted_plan.action_type,
@@ -113,6 +127,80 @@ class AccountRepository:
                 plan_version=plan_version,
                 schema_version=schema_version,
                 plan_digest=plan_digest,
+                reason_code=reason_code,
+                reason=reason,
                 details=evidence.model_dump(mode="json"),
             )
+            .returning(FinancialAction.id)
+        )
+        return (await self._session.scalars(statement)).one()
+
+    async def get_balance_confirmation(
+        self,
+        account_id: UUID,
+        balance_date: date,
+        *,
+        confirmation_id: UUID | None = None,
+    ) -> ConfirmedBalance | None:
+        confirmation = BalanceConfirmation
+        version = (
+            confirmation.revocation_action_id.is_(None)
+            if confirmation_id is None
+            else confirmation.id == confirmation_id
+        )
+        statement = (
+            select(
+                confirmation.id,
+                confirmation.account_id,
+                confirmation.balance_date,
+                confirmation.balance,
+                FinancialAction.created_at,
+            )
+            .join(
+                FinancialAction,
+                (FinancialAction.user_id == confirmation.user_id)
+                & (FinancialAction.id == confirmation.confirmation_action_id),
+            )
+            .where(
+                confirmation.user_id == self._user_id,
+                confirmation.account_id == account_id,
+                confirmation.balance_date == balance_date,
+                version,
+            )
+        )
+        row = (await self._session.execute(statement)).tuples().one_or_none()
+        return None if row is None else ConfirmedBalance(*row)
+
+    async def insert_balance_confirmation(
+        self,
+        *,
+        confirmation_id: UUID,
+        account_id: UUID,
+        balance_date: date,
+        balance: Decimal,
+        action_id: UUID,
+    ) -> None:
+        await self._session.execute(
+            insert(BalanceConfirmation).values(
+                id=confirmation_id,
+                user_id=self._user_id,
+                account_id=account_id,
+                balance_date=balance_date,
+                balance=balance,
+                confirmation_action_id=action_id,
+            )
+        )
+
+    async def revoke_balance_confirmation(
+        self, account_id: UUID, confirmation_id: UUID, *, action_id: UUID
+    ) -> None:
+        await self._session.execute(
+            update(BalanceConfirmation)
+            .where(
+                BalanceConfirmation.user_id == self._user_id,
+                BalanceConfirmation.account_id == account_id,
+                BalanceConfirmation.id == confirmation_id,
+                BalanceConfirmation.revocation_action_id.is_(None),
+            )
+            .values(revocation_action_id=action_id)
         )

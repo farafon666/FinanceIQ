@@ -13,6 +13,7 @@ from financeiq.modules.auth.domain import TOKEN_BYTES, encode_token, token_diges
 from financeiq.modules.auth.passwords import hash_password, verify_password
 from financeiq.modules.auth.repository import (
     find_active_credentials,
+    find_user_timezone,
     find_valid_session,
     insert_auth_session,
     insert_user,
@@ -117,6 +118,11 @@ async def change_timezone(
 ) -> tuple[UUID, str, str] | None:
     async with transaction(session):
         return await update_user_timezone(session, user_id, timezone)
+
+
+async def get_profile_timezone(session: AsyncSession, user_id: UUID) -> str:
+    """Read the zone for a verified owner in the caller's transaction."""
+    return await find_user_timezone(session, user_id)
 
 
 async def logout_user(session: AsyncSession, session_id: UUID) -> bool:

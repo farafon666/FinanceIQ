@@ -24,6 +24,8 @@ from financeiq.modules.accounts.router import ACCOUNTS_PREFIX
 from financeiq.modules.accounts.schemas import (
     AccountCreateRequest,
     AccountLifecycleRequest,
+    BalanceConfirmationRequest,
+    BalanceCorrectionRequest,
 )
 from financeiq.modules.auth.cleanup import run_auth_cleanup
 from financeiq.modules.auth.router import AUTH_PREFIX
@@ -39,6 +41,8 @@ class _FinanceIQAPI(FastAPI):
             TimezoneUpdateRequest,
             AccountCreateRequest,
             AccountLifecycleRequest,
+            BalanceConfirmationRequest,
+            BalanceCorrectionRequest,
         ):
             if model.__name__ not in schemas:
                 schemas[model.__name__] = model.model_json_schema()

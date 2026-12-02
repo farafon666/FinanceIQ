@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 
 from financeiq.api.dependencies import DatabaseSession
 from financeiq.api.errors import ErrorResponse, ValidationErrorResponse
@@ -16,6 +17,10 @@ from financeiq.modules.accounts.schemas import (
     AccountLifecycleResponse,
     AccountListResponse,
     AccountResponse,
+    BalanceConfirmationRequest,
+    BalanceConfirmationResponse,
+    BalanceCorrectionRequest,
+    BalanceDate,
 )
 from financeiq.modules.auth.dependencies import (
     CSRF_HEADER,
@@ -37,6 +42,10 @@ _validation_error = {
     "description": "Invalid request fields",
 }
 _not_found = {"model": ErrorResponse, "description": "Account not found"}
+_balance_not_found = {
+    "model": ErrorResponse,
+    "description": "Balance or account not found",
+}
 _write_errors = _session_errors | {
     400: {"model": ErrorResponse, "description": "Invalid JSON"},
     403: {"model": ErrorResponse, "description": "Origin or CSRF token rejected"},
@@ -56,6 +65,14 @@ _lifecycle_errors = _write_errors | {
     409: {
         "model": ErrorResponse,
         "description": "Conflicting request ID or account state",
+    },
+}
+_balance_path = "/{account_id}/balance-confirmations/{balance_date}"
+_balance_write_errors = _write_errors | {
+    404: _balance_not_found,
+    409: {
+        "model": ErrorResponse,
+        "description": "Conflicting request ID or balance version",
     },
 }
 
@@ -189,4 +206,117 @@ async def post_account_restore(
 ) -> AccountLifecycleResponse:
     return await _change_account_archive(
         account_id, request, current, session, archive=False
+    )
+
+
+@router.get(
+    _balance_path,
+    responses=_session_errors | {404: _balance_not_found, 422: _validation_error},
+)
+async def read_confirmed_balance(
+    account_id: UUID,
+    balance_date: BalanceDate,
+    current: CurrentSession,
+    session: DatabaseSession,
+) -> BalanceConfirmationResponse:
+    confirmed = await service.get_confirmed_balance(
+        session,
+        user_id=current.user_id,
+        account_id=account_id,
+        balance_date=balance_date,
+    )
+    if confirmed is None:
+        raise HTTPException(status_code=404)
+    return BalanceConfirmationResponse.model_validate(confirmed)
+
+
+async def _write_balance_confirmation(
+    account_id: UUID,
+    balance_date: BalanceDate,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+    payload: BalanceConfirmationRequest,
+    *,
+    expected_confirmation_id: UUID | None,
+) -> BalanceConfirmationResponse:
+    try:
+        confirmed = await service.write_balance_confirmation(
+            session,
+            user_id=current.user_id,
+            account_id=account_id,
+            balance_date=balance_date,
+            request_id=payload.request_id,
+            balance=payload.balance,
+            expected_confirmation_id=expected_confirmation_id,
+        )
+    except service.AccountNotFound, service.BalanceNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.BalanceConflict:
+        raise HTTPException(status_code=409) from None
+    except service.InvalidBalanceDate:
+        raise RequestValidationError(
+            [{"type": "value_error", "loc": ("path", "balance_date")}]
+        ) from None
+    return BalanceConfirmationResponse.model_validate(confirmed)
+
+
+@router.post(
+    _balance_path,
+    status_code=201,
+    responses=_balance_write_errors
+    | {
+        201: {
+            "description": "Balance confirmed",
+            "headers": {
+                "Location": {"schema": {"type": "string", "format": "uri-reference"}}
+            },
+        },
+    },
+    openapi_extra=json_request_body(BalanceConfirmationRequest) | _write_headers,
+)
+async def post_balance_confirmation(
+    account_id: UUID,
+    balance_date: BalanceDate,
+    request: Request,
+    response: Response,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> BalanceConfirmationResponse:
+    payload = await read_json_model(request, BalanceConfirmationRequest)
+    confirmed = await _write_balance_confirmation(
+        account_id,
+        balance_date,
+        current,
+        session,
+        payload,
+        expected_confirmation_id=None,
+    )
+    response.headers["Location"] = request.app.url_path_for(
+        "read_confirmed_balance",
+        account_id=account_id,
+        balance_date=balance_date.isoformat(),
+    )
+    return confirmed
+
+
+@router.patch(
+    _balance_path,
+    responses=_balance_write_errors,
+    openapi_extra=json_request_body(BalanceCorrectionRequest) | _write_headers,
+)
+async def patch_balance_confirmation(
+    account_id: UUID,
+    balance_date: BalanceDate,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> BalanceConfirmationResponse:
+    payload = await read_json_model(request, BalanceCorrectionRequest)
+    return await _write_balance_confirmation(
+        account_id,
+        balance_date,
+        current,
+        session,
+        payload,
+        expected_confirmation_id=payload.expected_confirmation_id,
     )
