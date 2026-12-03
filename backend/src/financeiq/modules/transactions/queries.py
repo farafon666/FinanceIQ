@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import ColumnElement, and_, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from financeiq.modules.transactions.models import Transaction
@@ -18,6 +18,37 @@ class ActiveFact:
     occurred_on: date
     amount: Decimal
     description: str
+
+
+def _active_fact_scope(
+    *, user_id: UUID, account_id: UUID, start_date: date, end_date: date
+) -> ColumnElement[bool]:
+    return and_(
+        Transaction.user_id == user_id,
+        Transaction.account_id == account_id,
+        Transaction.occurred_on.between(start_date, end_date),
+        Transaction.cancelled_by_id.is_(None),
+    )
+
+
+async def sum_active_fact_amount(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    account_id: UUID,
+    start_date: date,
+    end_date: date,
+) -> Decimal:
+    statement = select(func.sum(Transaction.amount)).where(
+        _active_fact_scope(
+            user_id=user_id,
+            account_id=account_id,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    )
+    amount = await session.scalar(statement)
+    return Decimal("0.00") if amount is None else amount
 
 
 async def stream_active_facts(
@@ -34,10 +65,12 @@ async def stream_active_facts(
     statement = (
         select(fact.id, fact.occurred_on, fact.amount, fact.description)
         .where(
-            fact.user_id == user_id,
-            fact.account_id == account_id,
-            fact.occurred_on.between(start_date, end_date),
-            fact.cancelled_by_id.is_(None),
+            _active_fact_scope(
+                user_id=user_id,
+                account_id=account_id,
+                start_date=start_date,
+                end_date=end_date,
+            )
         )
         .order_by(fact.occurred_on.desc(), fact.id.desc())
         .limit(limit)

@@ -2,8 +2,8 @@
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
-from decimal import Decimal
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal, localcontext
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4
@@ -21,7 +21,11 @@ from financeiq.modules.accounts.repository import (
     ConfirmedHistory,
 )
 from financeiq.modules.auth.service import get_profile_timezone
-from financeiq.modules.transactions.queries import ActiveFact, stream_active_facts
+from financeiq.modules.transactions.queries import (
+    ActiveFact,
+    stream_active_facts,
+    sum_active_fact_amount,
+)
 from financeiq.shared.financial_evidence import ActionEvidence, EvidencePlan
 from financeiq.shared.money import format_money
 
@@ -60,6 +64,13 @@ class HistoryConflict(Exception):
 class InvalidHistoryDate(Exception):
     def __init__(self, field: Literal["start_date", "end_date"]) -> None:
         self.field = field
+
+
+@dataclass(frozen=True)
+class CalculatedBalance:
+    balance_date: date
+    amount: Decimal | None
+    anchor: ConfirmedBalance | None
 
 
 @dataclass(frozen=True)
@@ -167,6 +178,13 @@ async def _today_in_profile(session: AsyncSession, user_id: UUID) -> date:
     return datetime.now(UTC).astimezone(ZoneInfo(timezone)).date()
 
 
+async def _validate_balance_date(
+    session: AsyncSession, user_id: UUID, balance_date: date
+) -> None:
+    if balance_date >= await _today_in_profile(session, user_id):
+        raise InvalidBalanceDate
+
+
 async def change_account_archive(
     session: AsyncSession,
     *,
@@ -234,6 +252,44 @@ async def get_confirmed_balance(
         ).get_balance_confirmation(account_id, balance_date)
 
 
+async def calculate_balance(
+    session: AsyncSession, *, user_id: UUID, account_id: UUID, balance_date: date
+) -> CalculatedBalance:
+    """Calculate an end-of-day balance in the caller's read-only snapshot."""
+    repository = AccountRepository(session, user_id=user_id)
+    if await repository.get_account(account_id) is None:
+        raise AccountNotFound
+    await _validate_balance_date(session, user_id, balance_date)
+
+    anchor = await repository.latest_active_balance(account_id, balance_date)
+    if anchor is None:
+        return CalculatedBalance(balance_date, None, None)
+    if anchor.balance_date == balance_date:
+        return CalculatedBalance(balance_date, anchor.balance, anchor)
+
+    bounds = HistoryRange(anchor.balance_date + timedelta(days=1), balance_date)
+    coverage = await history_coverage(
+        session, user_id=user_id, account_id=account_id, bounds=bounds
+    )
+    if coverage != [bounds]:
+        return CalculatedBalance(balance_date, None, anchor)
+
+    movement_total = await sum_active_fact_amount(
+        session,
+        user_id=user_id,
+        account_id=account_id,
+        start_date=bounds.start_date,
+        end_date=bounds.end_date,
+    )
+    # Both amounts are in whole kopecks. Allow one more digit for a carry.
+    precision = max(
+        len(anchor.balance.as_tuple().digits), len(movement_total.as_tuple().digits)
+    )
+    with localcontext(prec=precision + 1):
+        amount = anchor.balance + movement_total
+    return CalculatedBalance(balance_date, amount, anchor)
+
+
 async def _revoke_balance_for_correction(
     repository: AccountRepository,
     *,
@@ -299,8 +355,7 @@ async def write_balance_confirmation(
             }:
                 raise BalanceConflict
         else:
-            if balance_date >= await _today_in_profile(session, user_id):
-                raise InvalidBalanceDate
+            await _validate_balance_date(session, user_id, balance_date)
             current = await repository.get_balance_confirmation(
                 account_id, balance_date
             )

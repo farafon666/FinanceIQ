@@ -161,20 +161,11 @@ class AccountRepository:
         )
         return (await self._session.scalars(statement)).one()
 
-    async def get_balance_confirmation(
-        self,
-        account_id: UUID,
-        balance_date: date,
-        *,
-        confirmation_id: UUID | None = None,
-    ) -> ConfirmedBalance | None:
+    def _balance_confirmations(
+        self, account_id: UUID
+    ) -> Select[tuple[UUID, UUID, date, Decimal, datetime]]:
         confirmation = BalanceConfirmation
-        version = (
-            confirmation.revocation_action_id.is_(None)
-            if confirmation_id is None
-            else confirmation.id == confirmation_id
-        )
-        statement = (
+        return (
             select(
                 confirmation.id,
                 confirmation.account_id,
@@ -190,9 +181,40 @@ class AccountRepository:
             .where(
                 confirmation.user_id == self._user_id,
                 confirmation.account_id == account_id,
-                confirmation.balance_date == balance_date,
-                version,
             )
+        )
+
+    async def get_balance_confirmation(
+        self,
+        account_id: UUID,
+        balance_date: date,
+        *,
+        confirmation_id: UUID | None = None,
+    ) -> ConfirmedBalance | None:
+        confirmation = BalanceConfirmation
+        version = (
+            confirmation.revocation_action_id.is_(None)
+            if confirmation_id is None
+            else confirmation.id == confirmation_id
+        )
+        statement = self._balance_confirmations(account_id).where(
+            confirmation.balance_date == balance_date, version
+        )
+        row = (await self._session.execute(statement)).tuples().one_or_none()
+        return None if row is None else ConfirmedBalance(*row)
+
+    async def latest_active_balance(
+        self, account_id: UUID, balance_date: date
+    ) -> ConfirmedBalance | None:
+        confirmation = BalanceConfirmation
+        statement = (
+            self._balance_confirmations(account_id)
+            .where(
+                confirmation.balance_date <= balance_date,
+                confirmation.revocation_action_id.is_(None),
+            )
+            .order_by(confirmation.balance_date.desc())
+            .limit(1)
         )
         row = (await self._session.execute(statement)).tuples().one_or_none()
         return None if row is None else ConfirmedBalance(*row)
