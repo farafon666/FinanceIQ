@@ -66,11 +66,25 @@ class InvalidHistoryDate(Exception):
         self.field = field
 
 
+type BalanceStatus = Literal["confirmed", "estimated", "unknown"]
+type BalanceUnavailableReason = Literal["no_anchor", "incomplete_history"]
+
+
+@dataclass(frozen=True)
+class BalanceDiscrepancy:
+    previous_anchor: ConfirmedBalance
+    estimated_balance: Decimal
+    difference: Decimal
+
+
 @dataclass(frozen=True)
 class CalculatedBalance:
     balance_date: date
     amount: Decimal | None
     anchor: ConfirmedBalance | None
+    status: BalanceStatus
+    reason: BalanceUnavailableReason | None = None
+    discrepancy: BalanceDiscrepancy | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +266,15 @@ async def get_confirmed_balance(
         ).get_balance_confirmation(account_id, balance_date)
 
 
+async def read_balance(
+    session: AsyncSession, *, user_id: UUID, account_id: UUID, balance_date: date
+) -> CalculatedBalance:
+    async with transaction(session, read_only_snapshot=True):
+        return await calculate_balance(
+            session, user_id=user_id, account_id=account_id, balance_date=balance_date
+        )
+
+
 async def calculate_balance(
     session: AsyncSession, *, user_id: UUID, account_id: UUID, balance_date: date
 ) -> CalculatedBalance:
@@ -263,31 +286,79 @@ async def calculate_balance(
 
     anchor = await repository.latest_active_balance(account_id, balance_date)
     if anchor is None:
-        return CalculatedBalance(balance_date, None, None)
+        return CalculatedBalance(
+            balance_date, None, None, "unknown", reason="no_anchor"
+        )
     if anchor.balance_date == balance_date:
-        return CalculatedBalance(balance_date, anchor.balance, anchor)
+        previous = await repository.latest_active_balance(
+            account_id, balance_date, include_date=False
+        )
+        discrepancy = (
+            await _compare_balance(
+                session, user_id=user_id, confirmed=anchor, previous=previous
+            )
+            if previous is not None
+            else None
+        )
+        return CalculatedBalance(
+            balance_date, anchor.balance, anchor, "confirmed", discrepancy=discrepancy
+        )
 
+    amount = await _estimate_balance(
+        session, user_id=user_id, anchor=anchor, balance_date=balance_date
+    )
+    if amount is None:
+        return CalculatedBalance(
+            balance_date, None, anchor, "unknown", reason="incomplete_history"
+        )
+    return CalculatedBalance(balance_date, amount, anchor, "estimated")
+
+
+async def _compare_balance(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    confirmed: ConfirmedBalance,
+    previous: ConfirmedBalance,
+) -> BalanceDiscrepancy | None:
+    estimate = await _estimate_balance(
+        session, user_id=user_id, anchor=previous, balance_date=confirmed.balance_date
+    )
+    if estimate is None or estimate == confirmed.balance:
+        return None
+    difference = _add_amounts(confirmed.balance, estimate.copy_negate())
+    return BalanceDiscrepancy(previous, estimate, difference)
+
+
+async def _estimate_balance(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    anchor: ConfirmedBalance,
+    balance_date: date,
+) -> Decimal | None:
     bounds = HistoryRange(anchor.balance_date + timedelta(days=1), balance_date)
     coverage = await history_coverage(
-        session, user_id=user_id, account_id=account_id, bounds=bounds
+        session, user_id=user_id, account_id=anchor.account_id, bounds=bounds
     )
     if coverage != [bounds]:
-        return CalculatedBalance(balance_date, None, anchor)
+        return None
 
     movement_total = await sum_active_fact_amount(
         session,
         user_id=user_id,
-        account_id=account_id,
+        account_id=anchor.account_id,
         start_date=bounds.start_date,
         end_date=bounds.end_date,
     )
+    return _add_amounts(anchor.balance, movement_total)
+
+
+def _add_amounts(left: Decimal, right: Decimal) -> Decimal:
     # Both amounts are in whole kopecks. Allow one more digit for a carry.
-    precision = max(
-        len(anchor.balance.as_tuple().digits), len(movement_total.as_tuple().digits)
-    )
+    precision = max(len(left.as_tuple().digits), len(right.as_tuple().digits))
     with localcontext(prec=precision + 1):
-        amount = anchor.balance + movement_total
-    return CalculatedBalance(balance_date, amount, anchor)
+        return left + right
 
 
 async def _revoke_balance_for_correction(

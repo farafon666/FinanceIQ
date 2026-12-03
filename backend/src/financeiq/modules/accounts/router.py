@@ -21,6 +21,7 @@ from financeiq.modules.accounts.history_cursor import (
 )
 from financeiq.modules.accounts.repository import ConfirmedHistory
 from financeiq.modules.accounts.schemas import (
+    AccountBalanceResponse,
     AccountCreateRequest,
     AccountLifecycleRequest,
     AccountLifecycleResponse,
@@ -222,6 +223,43 @@ async def post_account_restore(
 ) -> AccountLifecycleResponse:
     return await _change_account_archive(
         account_id, request, current, session, archive=False
+    )
+
+
+@router.get(
+    "/{account_id}/balance/{balance_date}",
+    responses=_session_errors | {404: _not_found, 422: _validation_error},
+)
+async def read_account_balance(
+    account_id: UUID,
+    balance_date: BalanceDate,
+    current: CurrentSession,
+    session: DatabaseSession,
+) -> AccountBalanceResponse:
+    try:
+        result = await service.read_balance(
+            session,
+            user_id=current.user_id,
+            account_id=account_id,
+            balance_date=balance_date,
+        )
+    except service.AccountNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.InvalidBalanceDate:
+        raise RequestValidationError(
+            [{"type": "value_error", "loc": ("path", "balance_date")}]
+        ) from None
+    return AccountBalanceResponse.model_validate(
+        {
+            "account_id": account_id,
+            "balance_date": result.balance_date,
+            "currency_code": "RUB",
+            "status": result.status,
+            "balance": result.amount,
+            "anchor": result.anchor,
+            "reason": result.reason,
+            "discrepancy": result.discrepancy,
+        }
     )
 
 

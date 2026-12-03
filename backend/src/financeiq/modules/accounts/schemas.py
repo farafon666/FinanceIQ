@@ -11,10 +11,12 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    PlainSerializer,
     field_serializer,
     field_validator,
 )
 
+from financeiq.modules.accounts.service import BalanceStatus, BalanceUnavailableReason
 from financeiq.shared.money import format_money, parse_stored_money
 
 
@@ -93,6 +95,35 @@ def _require_eod_consent(value: object) -> Literal[True]:
 
 CalendarDate = Annotated[date, BeforeValidator(_parse_calendar_date)]
 BalanceDate = CalendarDate
+
+
+_BalanceAmount = Annotated[Decimal, PlainSerializer(format_money, return_type=str)]
+
+
+class BalanceAnchorResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    confirmation_id: UUID
+    balance_date: date
+
+
+class BalanceDiscrepancyResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    previous_anchor: BalanceAnchorResponse
+    estimated_balance: _BalanceAmount
+    difference: _BalanceAmount
+
+
+class AccountBalanceResponse(BaseModel):
+    account_id: UUID
+    balance_date: date
+    currency_code: Literal["RUB"]
+    status: BalanceStatus
+    balance: _BalanceAmount | None
+    anchor: BalanceAnchorResponse | None
+    reason: BalanceUnavailableReason | None
+    discrepancy: BalanceDiscrepancyResponse | None
 
 
 class BalanceConfirmationRequest(AccountLifecycleRequest):

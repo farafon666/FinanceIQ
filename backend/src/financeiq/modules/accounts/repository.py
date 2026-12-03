@@ -204,13 +204,18 @@ class AccountRepository:
         return None if row is None else ConfirmedBalance(*row)
 
     async def latest_active_balance(
-        self, account_id: UUID, balance_date: date
+        self, account_id: UUID, balance_date: date, *, include_date: bool = True
     ) -> ConfirmedBalance | None:
         confirmation = BalanceConfirmation
+        date_limit = (
+            confirmation.balance_date <= balance_date
+            if include_date
+            else confirmation.balance_date < balance_date
+        )
         statement = (
             self._balance_confirmations(account_id)
             .where(
-                confirmation.balance_date <= balance_date,
+                date_limit,
                 confirmation.revocation_action_id.is_(None),
             )
             .order_by(confirmation.balance_date.desc())

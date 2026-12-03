@@ -649,13 +649,55 @@ def test_balance_write_rejects_invalid_values(
 def test_balance_read_rejects_invalid_calendar_date(
     client: TestClient, session_headers: dict[str, str], value: str
 ) -> None:
+    for route in ("balance-confirmations", "balance"):
+        response = client.get(f"{ACCOUNT}/{route}/{value}", headers=session_headers)
+        assert response.status_code == 422
+        assert response.json()["error"]["fields"] == [
+            {"location": "path", "path": ["balance_date"], "code": "invalid_value"}
+        ]
+
+
+def test_account_balance_requires_session_and_valid_account_id(
+    client: TestClient, session_headers: dict[str, str]
+) -> None:
+    response = client.get(f"{ACCOUNT}/balance/2026-11-25")
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "authentication_required"
+    assert response.headers["cache-control"] == "no-store"
     response = client.get(
-        f"{ACCOUNT}/balance-confirmations/{value}", headers=session_headers
+        f"{ACCOUNTS}/invalid/balance/2026-11-25", headers=session_headers
     )
     assert response.status_code == 422
-    assert response.json()["error"]["fields"] == [
-        {"location": "path", "path": ["balance_date"], "code": "invalid_value"}
+    assert response.json()["error"]["fields"][0]["path"] == ["account_id"]
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_openapi_describes_account_balance(client: TestClient) -> None:
+    schema = client.get("/api/v1/openapi.json").json()
+    read = schema["paths"][f"{ACCOUNTS}/{{account_id}}/balance/{{balance_date}}"]["get"]
+    assert read["security"] == [{"APIKeyCookie": []}]
+    assert set(read["responses"]) == {"200", "401", "404", "422", "500"}
+    assert {
+        parameter["name"]: parameter["schema"]["format"]
+        for parameter in read["parameters"]
+        if parameter["in"] == "path" and parameter["required"]
+    } == {"account_id": "uuid", "balance_date": "date"}
+    models = schema["components"]["schemas"]
+    properties = models["AccountBalanceResponse"]["properties"]
+    assert properties["status"]["$ref"] == "#/components/schemas/BalanceStatus"
+    assert set(models["BalanceStatus"]["enum"]) == {"confirmed", "estimated", "unknown"}
+    assert properties["reason"]["anyOf"] == [
+        {"$ref": "#/components/schemas/BalanceUnavailableReason"},
+        {"type": "null"},
     ]
+    assert set(models["BalanceUnavailableReason"]["enum"]) == {
+        "no_anchor",
+        "incomplete_history",
+    }
+    assert properties["balance"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+    discrepancy = models["BalanceDiscrepancyResponse"]["properties"]
+    assert discrepancy["estimated_balance"]["type"] == "string"
+    assert discrepancy["difference"]["type"] == "string"
 
 
 def test_balance_correction_requires_the_version_and_explicit_consent(
