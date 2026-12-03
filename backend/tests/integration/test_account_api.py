@@ -910,15 +910,6 @@ async def test_read_account_balance_reports_provenance_and_exact_amounts(
         "discrepancy": None,
     }
     assert response.json() == unknown
-    foreign = await other.get(path)
-    missing = await other.get(f"{ACCOUNTS}/{uuid4()}/balance/2020-10-02")
-    assert foreign.status_code == missing.status_code == 404
-    assert foreign.json() == missing.json()
-    assert (
-        foreign.headers["cache-control"]
-        == missing.headers["cache-control"]
-        == ("no-store")
-    )
 
     created = await _change(
         client,
@@ -975,6 +966,17 @@ async def test_read_account_balance_reports_provenance_and_exact_amounts(
             "difference": "-29999999999999999.97",
         },
     }
+    foreign = await other.get(path)
+    missing = await other.get(f"{ACCOUNTS}/{uuid4()}/balance/2020-10-02")
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.json() == missing.json()
+    assert foreign.json()["error"]["code"] == "not_found"
+    assert (
+        foreign.headers["cache-control"]
+        == missing.headers["cache-control"]
+        == "no-store"
+    )
+
     later = await client.get(f"{account}/balance/2020-10-03")
     assert later.status_code == 200
     assert later.json() == unknown | {
@@ -1046,6 +1048,97 @@ async def test_balance_reconciliation_follows_corrections_and_coverage_revocatio
     async with financial_engine.begin() as connection:
         await cancel(connection, source)
     assert (await client.get(target_path)).json() == uncovered.json()
+
+
+async def test_balance_follows_corrected_facts_after_history_is_reconfirmed(
+    account_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = account_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        source = await book(
+            connection, ("0.20",), owner=owner, occurred_on="2020-10-02"
+        )
+        await book(
+            connection,
+            ("-0.10",),
+            owner=owner,
+            account=source.account,
+            occurred_on="2020-10-04",
+        )
+
+    account = f"{ACCOUNTS}/{source.account}"
+    history = f"{account}/history-confirmations"
+    target_path = f"{account}/balance/2020-10-04"
+    anchor = await _change(
+        client,
+        "POST",
+        f"{account}/balance-confirmations/2020-10-01",
+        _balance_payload("1.00"),
+    )
+    assert anchor.status_code == 201
+    complete = await _change(
+        client,
+        "POST",
+        history,
+        await _history_payload(client, history, "2020-10-02", "2020-10-04"),
+    )
+    assert complete.status_code == 201
+
+    estimated = {
+        "account_id": str(source.account),
+        "balance_date": "2020-10-04",
+        "currency_code": "RUB",
+        "status": "estimated",
+        "balance": "1.10",
+        "anchor": {
+            "confirmation_id": anchor.json()["confirmation_id"],
+            "balance_date": "2020-10-01",
+        },
+        "reason": None,
+        "discrepancy": None,
+    }
+    response = await client.get(target_path)
+    assert response.status_code == 200
+    assert response.json() == estimated
+
+    async with financial_engine.begin() as connection:
+        await cancel(connection, source)
+    revoked = await client.get(complete.headers["location"])
+    assert revoked.status_code == 200
+    assert revoked.json()["revocation_reason"] == "facts_removed"
+    unavailable = estimated | {
+        "status": "unknown",
+        "balance": None,
+        "reason": "incomplete_history",
+    }
+    response = await client.get(target_path)
+    assert response.status_code == 200
+    assert response.json() == unavailable
+
+    async with financial_engine.begin() as connection:
+        await book(
+            connection,
+            ("0.30",),
+            owner=owner,
+            account=source.account,
+            occurred_on="2020-10-02",
+        )
+    response = await client.get(target_path)
+    assert response.status_code == 200
+    assert response.json() == unavailable
+
+    renewed = await _change(
+        client,
+        "POST",
+        history,
+        await _history_payload(client, history, "2020-10-02", "2020-10-04"),
+    )
+    assert renewed.status_code == 201
+    response = await client.get(target_path)
+    assert response.status_code == 200
+    assert response.json() == estimated | {"balance": "1.20"}
 
 
 async def test_balance_confirmation_preserves_history_and_replays_original_result(
