@@ -31,6 +31,11 @@ from financeiq.modules.accounts.schemas import (
 from financeiq.modules.auth.cleanup import run_auth_cleanup
 from financeiq.modules.auth.router import AUTH_PREFIX
 from financeiq.modules.auth.schemas import TimezoneUpdateRequest
+from financeiq.modules.categories.router import CATEGORIES_PREFIX
+from financeiq.modules.categories.schemas import (
+    CategoryCreateRequest,
+    CategoryRenameRequest,
+)
 
 
 class _FinanceIQAPI(FastAPI):
@@ -45,6 +50,8 @@ class _FinanceIQAPI(FastAPI):
             BalanceConfirmationRequest,
             BalanceCorrectionRequest,
             HistoryConfirmationRequest,
+            CategoryCreateRequest,
+            CategoryRenameRequest,
         ):
             if model.__name__ not in schemas:
                 schemas[model.__name__] = model.model_json_schema()
@@ -111,7 +118,11 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
     app.add_exception_handler(RequestValidationError, request_validation_error_handler)
     app.add_middleware(
         PrivateResponseMiddleware,
-        prefixes=(API_PREFIX + AUTH_PREFIX, API_PREFIX + ACCOUNTS_PREFIX),
+        prefixes=(
+            API_PREFIX + AUTH_PREFIX,
+            API_PREFIX + ACCOUNTS_PREFIX,
+            API_PREFIX + CATEGORIES_PREFIX,
+        ),
     )
     app.include_router(create_router())
     return app

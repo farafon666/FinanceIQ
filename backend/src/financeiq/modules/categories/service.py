@@ -1,15 +1,34 @@
-"""Category initialization inside the registration transaction."""
+"""Category commands and registration initialization."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import UUID
 
+from asyncpg.exceptions import UniqueViolationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from financeiq.modules.categories.domain import normalize_category_name
+from financeiq.db.locks import lock_financial_owner
+from financeiq.db.session import transaction
+from financeiq.modules.categories.domain import CategoryKind, normalize_category_name
+from financeiq.modules.categories.models import Category
 from financeiq.modules.categories.repository import (
-    CategoryKind,
     CategoryRepository,
     NewCategory,
 )
+
+
+class CategoryNotFound(Exception):
+    pass
+
+
+class CategoryNameConflict(Exception):
+    pass
+
+
+class InvalidCategoryName(Exception):
+    pass
+
 
 _DEFAULT_CATEGORIES_V1: tuple[tuple[CategoryKind, str], ...] = (
     ("income", "Зарплата"),
@@ -31,3 +50,72 @@ async def create_default_categories(session: AsyncSession, user_id: UUID) -> Non
         name, name_key = normalize_category_name(default_name)
         categories.append(NewCategory(kind=kind, name=name, name_key=name_key))
     await CategoryRepository(session, user_id=user_id).create_categories(categories)
+
+
+async def list_categories(session: AsyncSession, *, user_id: UUID) -> list[Category]:
+    async with transaction(session):
+        return await CategoryRepository(session, user_id=user_id).list_categories()
+
+
+async def get_category(
+    session: AsyncSession, *, user_id: UUID, category_id: UUID
+) -> Category | None:
+    async with transaction(session):
+        return await CategoryRepository(session, user_id=user_id).get_category(
+            category_id
+        )
+
+
+def _validated_name(value: str) -> tuple[str, str]:
+    try:
+        return normalize_category_name(value)
+    except ValueError:
+        raise InvalidCategoryName from None
+
+
+@asynccontextmanager
+async def _write_transaction(session: AsyncSession) -> AsyncIterator[None]:
+    async with transaction(session):
+        try:
+            yield
+        except IntegrityError as error:
+            # The partial unique index checks writes immediately. Translate before
+            # the transaction boundary sanitizes unexpected database failures.
+            original = error.orig
+            cause = original.__cause__ if original is not None else None
+            if (
+                isinstance(cause, UniqueViolationError)
+                and getattr(cause, "constraint_name", None)
+                == "uq_categories_active_name"
+            ):
+                raise CategoryNameConflict from None
+            raise
+
+
+async def create_category(
+    session: AsyncSession, *, user_id: UUID, kind: CategoryKind, name: str
+) -> Category:
+    name, name_key = _validated_name(name)
+    async with _write_transaction(session):
+        repository = CategoryRepository(session, user_id=user_id)
+        (category,) = await repository.create_categories(
+            [NewCategory(kind=kind, name=name, name_key=name_key)]
+        )
+        return category
+
+
+async def rename_category(
+    session: AsyncSession, *, user_id: UUID, category_id: UUID, name: str
+) -> Category:
+    name, name_key = _validated_name(name)
+    async with _write_transaction(session):
+        await lock_financial_owner(session, user_id)
+        repository = CategoryRepository(session, user_id=user_id)
+        category = await repository.get_category(category_id, for_update=True)
+        if category is None:
+            raise CategoryNotFound
+        if (category.name, category.name_key) == (name, name_key):
+            return category
+        return await repository.rename_category(
+            category_id, name=name, name_key=name_key
+        )

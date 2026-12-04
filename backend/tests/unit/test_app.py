@@ -81,6 +81,8 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/accounts/{account_id}/history-confirmations/preview",
                         "/api/v1/accounts/{account_id}/history-confirmations/{confirmation_id}",
                         "/api/v1/accounts/{account_id}/history-confirmations/{confirmation_id}/revoke",
+                        "/api/v1/categories",
+                        "/api/v1/categories/{category_id}",
                     },
                 )
                 operation = schema["paths"]["/api/v1/health"]["get"]
@@ -91,6 +93,35 @@ class ApplicationTests(unittest.TestCase):
                 self.assertEqual(set(model["properties"]), {"status"})
                 self.assertEqual(model["properties"]["status"]["const"], "ok")
                 self.assertIn("status", model["required"])
+
+    def test_categories_openapi_describes_protected_writes(self) -> None:
+        schema = create_app().openapi()
+        collection = schema["paths"]["/api/v1/categories"]
+        detail = schema["paths"]["/api/v1/categories/{category_id}"]
+        self.assertEqual(set(collection), {"get", "post"})
+        self.assertEqual(set(detail), {"get", "patch"})
+        for operation, status, fields in (
+            (collection["post"], "201", {"kind", "name"}),
+            (detail["patch"], "200", {"name"}),
+        ):
+            self.assertIn("APIKeyCookie", operation["security"][0])
+            headers = {
+                parameter["name"]
+                for parameter in operation["parameters"]
+                if parameter["in"] == "header" and parameter["required"]
+            }
+            self.assertEqual(headers, {"Origin", "X-CSRF-Token"})
+            body = operation["requestBody"]["content"]["application/json"]["schema"]
+            model = schema["components"]["schemas"][body["$ref"].rsplit("/", 1)[1]]
+            self.assertEqual(set(model["required"]), fields)
+            self.assertFalse(model["additionalProperties"])
+            self.assertIn(status, operation["responses"])
+            self.assertIn("409", operation["responses"])
+        self.assertIn("Location", collection["post"]["responses"]["201"]["headers"])
+        kind = schema["components"]["schemas"]["CategoryCreateRequest"]["properties"][
+            "kind"
+        ]
+        self.assertEqual(kind["enum"], ["income", "expense"])
 
     def test_registration_openapi_uses_the_public_error_models(self) -> None:
         with TestClient(create_app()) as client:

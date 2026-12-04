@@ -2,16 +2,14 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from financeiq.db.locks import lock_financial_owner
+from financeiq.modules.categories.domain import CategoryKind
 from financeiq.modules.categories.models import Category
-
-type CategoryKind = Literal["income", "expense"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,10 +32,17 @@ class CategoryRepository:
         )
         return list(await self._session.scalars(statement))
 
-    async def get_category(self, category_id: UUID) -> Category | None:
-        statement = select(Category).where(
-            Category.user_id == self._user_id, Category.id == category_id
-        )
+    def _category_scope(self, category_id: UUID) -> ColumnElement[bool]:
+        return (Category.user_id == self._user_id) & (Category.id == category_id)
+
+    async def get_category(
+        self, category_id: UUID, *, for_update: bool = False
+    ) -> Category | None:
+        statement = select(Category).where(self._category_scope(category_id))
+        if for_update:
+            statement = statement.with_for_update(key_share=True).execution_options(
+                populate_existing=True
+            )
         return (await self._session.scalars(statement)).one_or_none()
 
     async def create_categories(
@@ -59,3 +64,14 @@ class CategoryRepository:
         self._session.add_all(rows)
         await self._session.flush()
         return rows
+
+    async def rename_category(
+        self, category_id: UUID, *, name: str, name_key: str
+    ) -> Category:
+        statement = (
+            update(Category)
+            .where(self._category_scope(category_id))
+            .values(name=name, name_key=name_key)
+            .returning(Category)
+        )
+        return (await self._session.scalars(statement)).one()
