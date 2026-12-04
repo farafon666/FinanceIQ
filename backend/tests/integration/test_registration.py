@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from unicodedata import normalize
 from uuid import UUID
 
@@ -15,9 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from financeiq.main import create_app
 from financeiq.modules.auth.models import AuthSession, User
-from financeiq.modules.categories import service as categories_service
 from financeiq.modules.categories.models import CategorizationRule, Category
-from financeiq.modules.categories.repository import insert_categories
+from financeiq.modules.categories.repository import CategoryRepository, NewCategory
 from tests.support.postgres import TestPostgres
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
@@ -164,14 +163,16 @@ async def test_category_failure_rolls_back_registration(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    create_categories = CategoryRepository.create_categories
+
     async def fail_after_first_insert(
-        session: AsyncSession, categories: list[Category]
-    ) -> None:
-        await insert_categories(session, categories[:1])
+        repository: CategoryRepository, categories: Sequence[NewCategory]
+    ) -> list[Category]:
+        await create_categories(repository, categories[:1])
         raise RuntimeError("private-category-failure-marker")
 
     with monkeypatch.context() as patch, caplog.at_level(logging.DEBUG):
-        patch.setattr(categories_service, "insert_categories", fail_after_first_insert)
+        patch.setattr(CategoryRepository, "create_categories", fail_after_first_insert)
         response = await client.post(REGISTER, json=REQUEST)
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "internal_error"
