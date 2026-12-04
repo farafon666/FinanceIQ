@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.engine import Dialect, ExceptionContext
 from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -20,7 +21,12 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry, NullPool, Pool
 
 from financeiq.core.config import MigrationSettings, Settings
-from financeiq.db.errors import DATABASE_EXCEPTIONS, DatabaseError, finish_cleanup
+from financeiq.db.errors import (
+    DATABASE_EXCEPTIONS,
+    DatabaseError,
+    RetryableDatabaseError,
+    finish_cleanup,
+)
 
 
 def create_engine(settings: Settings) -> AsyncEngine:
@@ -145,6 +151,11 @@ async def transaction(
         except DatabaseError:
             if not isinstance(error, asyncio.CancelledError):
                 raise
+        if isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", None) in (
+            "40P01",
+            "40001",
+        ):
+            raise RetryableDatabaseError() from None
         if isinstance(error, DATABASE_EXCEPTIONS):
             raise DatabaseError() from None
         raise

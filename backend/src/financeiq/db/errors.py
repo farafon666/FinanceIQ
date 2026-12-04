@@ -15,6 +15,10 @@ class DatabaseError(RuntimeError):
         super().__init__("Database operation failed.")
 
 
+class RetryableDatabaseError(DatabaseError):
+    """PostgreSQL rejected the transaction with a known rollback outcome."""
+
+
 DATABASE_EXCEPTIONS = (
     DatabaseError,
     SQLAlchemyError,

@@ -32,9 +32,12 @@ from financeiq.modules.auth.cleanup import run_auth_cleanup
 from financeiq.modules.auth.router import AUTH_PREFIX
 from financeiq.modules.auth.schemas import TimezoneUpdateRequest
 from financeiq.modules.categories.router import CATEGORIES_PREFIX
+from financeiq.modules.categories.rule_router import CATEGORIZATION_RULES_PREFIX
 from financeiq.modules.categories.schemas import (
     CategoryCreateRequest,
     CategoryRenameRequest,
+    RuleCreateRequest,
+    RulePatchRequest,
 )
 
 
@@ -52,6 +55,8 @@ class _FinanceIQAPI(FastAPI):
             HistoryConfirmationRequest,
             CategoryCreateRequest,
             CategoryRenameRequest,
+            RuleCreateRequest,
+            RulePatchRequest,
         ):
             if model.__name__ not in schemas:
                 schemas[model.__name__] = model.model_json_schema()
@@ -122,6 +127,7 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
             API_PREFIX + AUTH_PREFIX,
             API_PREFIX + ACCOUNTS_PREFIX,
             API_PREFIX + CATEGORIES_PREFIX,
+            API_PREFIX + CATEGORIZATION_RULES_PREFIX,
         ),
     )
     app.include_router(create_router())

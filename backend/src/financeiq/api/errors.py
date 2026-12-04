@@ -57,6 +57,14 @@ class AuthenticationRequired(HTTPException):
         super().__init__(status_code=401)
 
 
+class RequestConflict(HTTPException):
+    """A documented conflict with a fixed, public code and message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(status_code=409)
+        self.public_error = ErrorBody(code=code, message=message)
+
+
 class InvalidCursor(RequestValidationError):
     def __init__(self) -> None:
         super().__init__([{"type": "invalid_cursor", "loc": ("query", "cursor")}])
@@ -75,6 +83,11 @@ def error_response(
 
 async def http_error_handler(request: Request, error: Exception) -> JSONResponse:
     assert isinstance(error, HTTPException)
+    if isinstance(error, RequestConflict):
+        return JSONResponse(
+            status_code=409,
+            content=ErrorResponse(error=error.public_error).model_dump(),
+        )
     if isinstance(error, AuthenticationRequired):
         return JSONResponse(
             status_code=401,

@@ -1,4 +1,4 @@
-"""Category persistence for one verified owner in the caller's transaction."""
+"""Category and rule persistence in the caller's transaction."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from financeiq.db.locks import lock_financial_owner
 from financeiq.modules.categories.domain import CategoryKind
-from financeiq.modules.categories.models import Category
+from financeiq.modules.categories.models import CategorizationRule, Category
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,5 +73,61 @@ class CategoryRepository:
             .where(self._category_scope(category_id))
             .values(name=name, name_key=name_key)
             .returning(Category)
+        )
+        return (await self._session.scalars(statement)).one()
+
+
+class CategorizationRuleRepository:
+    def __init__(self, session: AsyncSession, *, user_id: UUID) -> None:
+        self._session = session
+        self._user_id = user_id
+
+    def _rule_scope(self, rule_id: UUID) -> ColumnElement[bool]:
+        return (CategorizationRule.user_id == self._user_id) & (
+            CategorizationRule.id == rule_id
+        )
+
+    async def get_rule(self, rule_id: UUID) -> CategorizationRule | None:
+        statement = (
+            select(CategorizationRule)
+            .where(self._rule_scope(rule_id))
+            .execution_options(populate_existing=True)
+        )
+        return (await self._session.scalars(statement)).one_or_none()
+
+    async def active_priority_in_use(
+        self, priority: int, *, excluding_rule_id: UUID | None = None
+    ) -> bool:
+        statement = select(CategorizationRule.id).where(
+            CategorizationRule.user_id == self._user_id,
+            CategorizationRule.active_priority == priority,
+        )
+        if excluding_rule_id is not None:
+            statement = statement.where(CategorizationRule.id != excluding_rule_id)
+        return await self._session.scalar(statement) is not None
+
+    async def create_rule(
+        self, *, category_id: UUID, pattern: str, priority: int, is_active: bool
+    ) -> CategorizationRule:
+        rule = CategorizationRule(
+            user_id=self._user_id,
+            category_id=category_id,
+            pattern=pattern,
+            priority=priority,
+            is_active=is_active,
+        )
+        self._session.add(rule)
+        await self._session.flush()
+        return rule
+
+    async def update_rule(
+        self, rule_id: UUID, *, category_id: UUID, pattern: str, is_active: bool
+    ) -> CategorizationRule:
+        statement = (
+            update(CategorizationRule)
+            .where(self._rule_scope(rule_id))
+            .values(category_id=category_id, pattern=pattern, is_active=is_active)
+            .returning(CategorizationRule)
+            .execution_options(populate_existing=True)
         )
         return (await self._session.scalars(statement)).one()

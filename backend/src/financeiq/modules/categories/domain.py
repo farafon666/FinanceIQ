@@ -41,4 +41,11 @@ def normalize_category_name(value: str) -> tuple[str, str]:
 
 def normalize_rule_pattern(value: str) -> str:
     """Validate a display pattern; matching uses category_text_v1 separately."""
-    return _validated_display(value, 200)
+    pattern = _validated_display(value, 200)
+    if "\0" in pattern:
+        raise ValueError("Invalid rule pattern.")
+    try:
+        pattern.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("Invalid rule pattern.") from None
+    return pattern
