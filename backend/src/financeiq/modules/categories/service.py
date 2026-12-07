@@ -8,11 +8,13 @@ from asyncpg.exceptions import UniqueViolationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from financeiq.db.errors import RetryableDatabaseError
 from financeiq.db.locks import lock_financial_owner
 from financeiq.db.session import transaction
 from financeiq.modules.categories.domain import CategoryKind, normalize_category_name
 from financeiq.modules.categories.models import Category
 from financeiq.modules.categories.repository import (
+    CategorizationRuleRepository,
     CategoryRepository,
     NewCategory,
 )
@@ -119,3 +121,27 @@ async def rename_category(
         return await repository.rename_category(
             category_id, name=name, name_key=name_key
         )
+
+
+async def change_category_archive(
+    session: AsyncSession, *, user_id: UUID, category_id: UUID, archive: bool
+) -> Category:
+    async def change_once() -> Category:
+        async with _write_transaction(session):
+            await lock_financial_owner(session, user_id)
+            repository = CategoryRepository(session, user_id=user_id)
+            category = await repository.get_category(category_id, for_update=True)
+            if category is None:
+                raise CategoryNotFound
+            if archive == (category.archived_at is not None):
+                return category
+            if archive:
+                # The archive trigger disables these rules in the same transaction.
+                rules = CategorizationRuleRepository(session, user_id=user_id)
+                await rules.lock_active_category_rules(category_id)
+            return await repository.set_archive_state(category_id, archive=archive)
+
+    try:
+        return await change_once()
+    except RetryableDatabaseError:
+        return await change_once()

@@ -20,8 +20,11 @@ from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
 from financeiq.modules.auth.passwords import hash_password
 from financeiq.modules.auth.repository import insert_user
 from financeiq.modules.categories.models import CategorizationRule, Category
-from financeiq.modules.categories.repository import CategorizationRuleRepository
-from tests.support.financial import book, classify, snapshot
+from financeiq.modules.categories.repository import (
+    CategorizationRuleRepository,
+    CategoryRepository,
+)
+from tests.support.financial import book, cancel, classify, confirmation, snapshot
 from tests.support.postgres import TestPostgres
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
@@ -260,6 +263,289 @@ async def test_category_access_and_validation_use_public_errors(
         response = await first.request(method, CATEGORIES, headers=headers)
         assert response.status_code == 401
         assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("action", ["archive", "restore"])
+async def test_category_lifecycle_requires_owner_and_protected_write(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient], action: str
+) -> None:
+    first, other = category_clients
+    created = await _create(first, "Lifecycle scope")
+    detail = created.headers["location"]
+    path = f"{detail}/{action}"
+    headers = _write_headers(first)
+    for rejected_headers in (
+        {CSRF_HEADER: headers[CSRF_HEADER]},
+        headers | {"Origin": "https://other.invalid"},
+        {"Origin": ORIGIN},
+        headers | {CSRF_HEADER: "invalid"},
+    ):
+        response = await first.post(path, headers=rejected_headers)
+        assert response.status_code == 403
+        assert response.headers["cache-control"] == "no-store"
+
+    foreign = await other.post(path, headers=_write_headers(other))
+    missing = await other.post(
+        f"{CATEGORIES}/{uuid4()}/{action}", headers=_write_headers(other)
+    )
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.json() == missing.json()
+    assert foreign.headers["cache-control"] == "no-store"
+    invalid = await first.post(f"{CATEGORIES}/invalid/{action}", headers=headers)
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["fields"][0]["path"] == ["category_id"]
+    assert invalid.headers["cache-control"] == "no-store"
+    assert (await first.get(detail)).json() == created.json()
+    first.cookies.clear()
+    anonymous = await first.post(path, headers=headers)
+    assert anonymous.status_code == 401
+    assert anonymous.headers["cache-control"] == "no-store"
+
+
+async def test_category_archive_and_restore_preserve_history_and_disable_rules(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = category_clients
+    created = await _create(client, "Lifecycle history")
+    category = created.json()
+    category_id = category["id"]
+    detail = created.headers["location"]
+    headers = _write_headers(client)
+    first = await _create_rule(client, category_id, 10)
+    second = await _create_rule(client, category_id, 20)
+    disabled = await _create_rule(client, category_id, 20, active=False)
+    other_category = (await _create(client, "Unrelated")).json()["id"]
+    unrelated = await _create_rule(client, other_category, 30)
+
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        active = await book(connection, owner=owner, occurred_on="2020-10-02")
+        cancelled = await book(connection, owner=owner, occurred_on="2020-10-02")
+        for value, rule in ((active, first), (cancelled, second)):
+            await classify(
+                connection,
+                value,
+                value.facts[0],
+                kind="set_category",
+                changes={
+                    "category_id": UUID(category_id),
+                    "category_origin": "rule",
+                    "categorization_rule_id": UUID(rule["id"]),
+                },
+            )
+        await cancel(connection, cancelled)
+        anchor = await confirmation(
+            connection, active, balance=True, start="2020-10-01"
+        )
+        history = await confirmation(
+            connection, active, start="2020-10-02", end="2020-10-02"
+        )
+        before = {
+            value.facts[0]: await snapshot(connection, value.facts[0])
+            for value in (active, cancelled)
+        }
+
+    account = f"/api/v1/accounts/{active.account}"
+    balance_path = f"{account}/balance/2020-10-02"
+    history_path = f"{account}/history-confirmations/{history}"
+    balance_before = await client.get(balance_path)
+    history_before = await client.get(history_path)
+    assert balance_before.status_code == history_before.status_code == 200
+    balance = balance_before.json()
+    assert balance["status"] == "estimated"
+    assert balance["balance"] == "-100.00"
+    assert balance["anchor"]["confirmation_id"] == str(anchor)
+    assert history_before.json()["revoked_at"] is None
+
+    archived = await client.post(f"{detail}/archive", headers=headers)
+    assert archived.status_code == 200
+    assert archived.headers["cache-control"] == "no-store"
+    archived_at = archived.json()["archived_at"]
+    assert archived_at.endswith("Z")
+    assert datetime.fromisoformat(archived_at) >= datetime.fromisoformat(
+        category["created_at"]
+    )
+    assert archived.json() == category | {"archived_at": archived_at}
+    assert archived.json() in (await client.get(CATEGORIES)).json()["items"]
+    assert (await client.get(detail)).json() == archived.json()
+
+    first_path = f"{RULES}/{first['id']}"
+    blocked = await client.patch(first_path, json={"is_active": True}, headers=headers)
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "rule_category_archived"
+
+    for action, expected in (
+        ("archive", archived.json()),
+        ("restore", category),
+        ("restore", category),
+    ):
+        response = await client.post(f"{detail}/{action}", headers=headers)
+        assert response.status_code == 200
+        assert response.json() == expected
+        assert response.headers["cache-control"] == "no-store"
+        for rule in (first, second, disabled, unrelated):
+            stored = await client.get(f"{RULES}/{rule['id']}")
+            assert stored.json() == rule | {"is_active": rule == unrelated}
+        assert (await client.get(balance_path)).json() == balance
+        assert (await client.get(history_path)).json() == history_before.json()
+        async with financial_engine.connect() as connection:
+            for fact, previous in before.items():
+                assert await snapshot(connection, fact) == previous
+
+    await _create_rule(client, other_category, 10)
+    blocked = await client.patch(first_path, json={"is_active": True}, headers=headers)
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "rule_priority_conflict"
+    assert (await client.get(first_path)).json() == first | {"is_active": False}
+    enabled = await client.patch(
+        f"{RULES}/{second['id']}", json={"is_active": True}, headers=headers
+    )
+    assert enabled.status_code == 200
+    assert enabled.json() == second
+    repeated = await client.post(f"{detail}/restore", headers=headers)
+    assert repeated.json() == category
+    assert (await client.get(f"{RULES}/{second['id']}")).json() == second
+
+
+async def test_category_restore_checks_normalized_name_in_its_scope(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, other = category_clients
+    created = await _create(client, "Straße")
+    detail = created.headers["location"]
+    headers = _write_headers(client)
+    archived = await client.post(f"{detail}/archive", headers=headers)
+    assert archived.status_code == 200
+    replacement = await _create(client, " STRASSE ")
+    assert replacement.status_code == 201
+    assert (await _create(client, "strasse", kind="income")).status_code == 201
+    assert (await _create(other, "strasse")).status_code == 201
+
+    conflict = await client.post(f"{detail}/restore", headers=headers)
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "conflict"
+    assert conflict.headers["cache-control"] == "no-store"
+    assert (await client.get(detail)).json() == archived.json()
+    replacement_detail = replacement.headers["location"]
+    assert (await client.get(replacement_detail)).json() == replacement.json()
+
+    renamed = await client.patch(
+        replacement_detail, json={"name": "Replacement"}, headers=headers
+    )
+    assert renamed.status_code == 200
+    restored = await client.post(f"{detail}/restore", headers=headers)
+    assert restored.status_code == 200
+    assert restored.json() == created.json()
+
+
+async def test_category_restore_serializes_with_creation_of_same_name(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, _ = category_clients
+    created = await _create(client, "Racing name")
+    detail = created.headers["location"]
+    headers = _write_headers(client)
+    archived = await client.post(f"{detail}/archive", headers=headers)
+    assert archived.status_code == 200
+    restored, replacement = await asyncio.gather(
+        client.post(f"{detail}/restore", headers=headers),
+        _create(client, "Racing name"),
+    )
+    if restored.status_code == 200:
+        expected = created.json()
+        assert replacement.status_code == 409
+        assert replacement.json()["error"]["code"] == "conflict"
+    else:
+        expected = archived.json()
+        assert replacement.status_code == 201 and restored.status_code == 409
+        assert restored.json()["error"]["code"] == "conflict"
+    assert (await client.get(detail)).json() == expected
+    active = replacement.json() if replacement.status_code == 201 else expected
+    assert [
+        item
+        for item in (await client.get(CATEGORIES)).json()["items"]
+        if item["name"] == "Racing name" and item["archived_at"] is None
+    ] == [active]
+
+
+async def test_category_archive_serializes_with_rule_activation(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, _ = category_clients
+    created = await _create(client, "Racing rule activation")
+    detail = created.headers["location"]
+    rule = await _create_rule(client, created.json()["id"], 10, active=False)
+    path = f"{RULES}/{rule['id']}"
+    headers = _write_headers(client)
+    archived, activated = await asyncio.gather(
+        client.post(f"{detail}/archive", headers=headers),
+        client.patch(path, json={"is_active": True}, headers=headers),
+    )
+    assert archived.status_code == 200 and archived.json()["archived_at"] is not None
+    if activated.status_code == 200:
+        assert activated.json() == rule | {"is_active": True}
+    else:
+        assert activated.status_code == 409
+        assert activated.json()["error"]["code"] == "rule_category_archived"
+    assert (await client.get(detail)).json() == archived.json()
+    assert (await client.get(path)).json() == rule
+
+
+@pytest.mark.parametrize(
+    ("sqlstate", "always_fail"), [("40P01", False), ("40001", True)]
+)
+async def test_category_archive_and_rule_disabling_roll_back_together(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    monkeypatch: pytest.MonkeyPatch,
+    sqlstate: str,
+    always_fail: bool,
+) -> None:
+    client, _ = category_clients
+    created = await _create(client, "Rollback category archive")
+    rule = await _create_rule(client, created.json()["id"], 10)
+    detail = created.headers["location"]
+    set_archive_state = CategoryRepository.set_archive_state
+    prior_archives: list[datetime | None] = []
+
+    async def fail_after_update(
+        repository: CategoryRepository, category_id: UUID, *, archive: bool
+    ) -> Category:
+        before = await repository.get_category(category_id)
+        assert before is not None
+        prior_archives.append(before.archived_at)
+        category = await set_archive_state(repository, category_id, archive=archive)
+        session = async_object_session(category)
+        assert session is not None
+        active = await session.scalar(
+            select(CategorizationRule.is_active).where(
+                CategorizationRule.id == UUID(rule["id"])
+            )
+        )
+        assert active is False
+        if len(prior_archives) == 1 or always_fail:
+            await session.execute(
+                text(
+                    f"DO $$ BEGIN RAISE SQLSTATE '{sqlstate}' USING MESSAGE = 'private'; END $$"
+                )
+            )
+        return category
+
+    monkeypatch.setattr(CategoryRepository, "set_archive_state", fail_after_update)
+    response = await client.post(f"{detail}/archive", headers=_write_headers(client))
+    assert prior_archives == [None, None]
+    stored = (await client.get(f"{RULES}/{rule['id']}")).json()
+    if always_fail:
+        assert response.status_code == 500
+        assert response.json()["error"]["code"] == "internal_error"
+        assert "private" not in response.text
+        assert (await client.get(detail)).json() == created.json()
+        assert stored == rule
+    else:
+        assert response.status_code == 200
+        assert response.json()["archived_at"] is not None
+        assert (await client.get(detail)).json() == response.json()
+        assert stored == rule | {"is_active": False}
 
 
 async def test_rules_can_change_target_and_activity_without_rewriting_history(

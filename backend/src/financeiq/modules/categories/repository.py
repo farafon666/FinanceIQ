@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, select, update
+from sqlalchemy import ColumnElement, DateTime, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from financeiq.db.locks import lock_financial_owner
@@ -76,6 +76,25 @@ class CategoryRepository:
         )
         return (await self._session.scalars(statement)).one()
 
+    async def set_archive_state(self, category_id: UUID, *, archive: bool) -> Category:
+        archived_at = (
+            func.greatest(
+                func.clock_timestamp(),
+                Category.created_at,
+                type_=DateTime(timezone=True),
+            )
+            if archive
+            else None
+        )
+        statement = (
+            update(Category)
+            .where(self._category_scope(category_id))
+            .values(archived_at=archived_at)
+            .returning(Category)
+            .execution_options(populate_existing=True)
+        )
+        return (await self._session.scalars(statement)).one()
+
 
 class CategorizationRuleRepository:
     def __init__(self, session: AsyncSession, *, user_id: UUID) -> None:
@@ -112,6 +131,18 @@ class CategorizationRuleRepository:
             .order_by(CategorizationRule.priority)
         )
         return list((await self._session.execute(statement)).tuples())
+
+    async def lock_active_category_rules(self, category_id: UUID) -> None:
+        await self._session.execute(
+            select(CategorizationRule.id)
+            .where(
+                CategorizationRule.user_id == self._user_id,
+                CategorizationRule.category_id == category_id,
+                CategorizationRule.is_active.is_(True),
+            )
+            .order_by(CategorizationRule.id)
+            .with_for_update(key_share=True)
+        )
 
     def _rule_scope(self, rule_id: UUID) -> ColumnElement[bool]:
         return (CategorizationRule.user_id == self._user_id) & (

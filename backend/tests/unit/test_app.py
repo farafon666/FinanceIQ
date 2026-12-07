@@ -83,6 +83,8 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/accounts/{account_id}/history-confirmations/{confirmation_id}/revoke",
                         "/api/v1/categories",
                         "/api/v1/categories/{category_id}",
+                        "/api/v1/categories/{category_id}/archive",
+                        "/api/v1/categories/{category_id}/restore",
                         "/api/v1/categorization-rules",
                         "/api/v1/categorization-rules/priorities",
                         "/api/v1/categorization-rules/{rule_id}",
@@ -125,6 +127,39 @@ class ApplicationTests(unittest.TestCase):
             "kind"
         ]
         self.assertEqual(kind["enum"], ["income", "expense"])
+
+    def test_category_lifecycle_openapi_describes_protected_bodyless_writes(
+        self,
+    ) -> None:
+        paths = create_app().openapi()["paths"]
+        for action in ("archive", "restore"):
+            path = paths[f"/api/v1/categories/{{category_id}}/{action}"]
+            self.assertEqual(set(path), {"post"})
+            operation = path["post"]
+            self.assertIn("APIKeyCookie", operation["security"][0])
+            self.assertNotIn("requestBody", operation)
+            required = {
+                (parameter["in"], parameter["name"])
+                for parameter in operation["parameters"]
+                if parameter["required"]
+            }
+            self.assertEqual(
+                required,
+                {
+                    ("path", "category_id"),
+                    ("header", "Origin"),
+                    ("header", "X-CSRF-Token"),
+                },
+            )
+            responses = operation["responses"]
+            expected_errors = {"401", "403", "404", "422", "500"}
+            if action == "restore":
+                expected_errors.add("409")
+            self.assertEqual(set(responses) - {"200"}, expected_errors)
+            self.assertEqual(
+                responses["200"]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/CategoryResponse",
+            )
 
     def test_categorization_rules_openapi_describes_protected_writes(self) -> None:
         schema = create_app().openapi()

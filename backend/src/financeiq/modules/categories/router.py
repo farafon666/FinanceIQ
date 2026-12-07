@@ -39,13 +39,20 @@ _validation_error = {
     "model": ValidationErrorResponse,
     "description": "Invalid request fields",
 }
-_write_errors = _session_errors | {
-    400: {"model": ErrorResponse, "description": "Invalid JSON"},
+_write_access_errors = _session_errors | {
     403: {"model": ErrorResponse, "description": "Origin or CSRF token rejected"},
-    409: {"model": ErrorResponse, "description": "Active category name already in use"},
-    415: {"model": ErrorResponse, "description": "Unsupported media type"},
     422: _validation_error,
 }
+_name_conflict = {
+    "model": ErrorResponse,
+    "description": "Active category name already in use",
+}
+_write_errors = _write_access_errors | {
+    400: {"model": ErrorResponse, "description": "Invalid JSON"},
+    409: _name_conflict,
+    415: {"model": ErrorResponse, "description": "Unsupported media type"},
+}
+_lifecycle_errors = _write_access_errors | {404: _not_found}
 _write_headers = {
     "parameters": [
         {"name": name, "in": "header", "required": True, "schema": {"type": "string"}}
@@ -141,3 +148,37 @@ async def patch_category(
             session, user_id=current.user_id, category_id=category_id, name=payload.name
         )
     return CategoryResponse.model_validate(category)
+
+
+async def _change_category_archive(
+    category_id: UUID,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+    *,
+    archive: bool,
+) -> CategoryResponse:
+    with _write_error_responses():
+        category = await service.change_category_archive(
+            session, user_id=current.user_id, category_id=category_id, archive=archive
+        )
+    return CategoryResponse.model_validate(category)
+
+
+@router.post(
+    "/{category_id}/archive", responses=_lifecycle_errors, openapi_extra=_write_headers
+)
+async def post_category_archive(
+    category_id: UUID, current: CurrentWriteSession, session: DatabaseSession
+) -> CategoryResponse:
+    return await _change_category_archive(category_id, current, session, archive=True)
+
+
+@router.post(
+    "/{category_id}/restore",
+    responses=_lifecycle_errors | {409: _name_conflict},
+    openapi_extra=_write_headers,
+)
+async def post_category_restore(
+    category_id: UUID, current: CurrentWriteSession, session: DatabaseSession
+) -> CategoryResponse:
+    return await _change_category_archive(category_id, current, session, archive=False)
