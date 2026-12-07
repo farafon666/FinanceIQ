@@ -8,7 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from financeiq.db.errors import RetryableDatabaseError
 from financeiq.db.locks import lock_financial_owner, lock_financial_rows
 from financeiq.db.session import transaction
-from financeiq.modules.categories.domain import normalize_rule_pattern
+from financeiq.modules.categories.domain import (
+    MatchingRule,
+    RuleMatch,
+    category_text_v1,
+    normalize_rule_pattern,
+)
 from financeiq.modules.categories.models import CategorizationRule, Category
 from financeiq.modules.categories.repository import (
     CategorizationRuleRepository,
@@ -96,6 +101,27 @@ async def list_rules(
 ) -> list[CategorizationRule]:
     async with transaction(session):
         return await CategorizationRuleRepository(session, user_id=user_id).list_rules()
+
+
+async def load_matching_rules(
+    session: AsyncSession, *, user_id: UUID
+) -> tuple[MatchingRule, ...]:
+    """Prepare one owner's rule set within the caller's transaction."""
+    rows = await CategorizationRuleRepository(
+        session, user_id=user_id
+    ).list_rules_for_matching()
+    rules: list[MatchingRule] = []
+    for rule_id, category_id, kind, pattern in rows:
+        pattern_key = category_text_v1(pattern)
+        if pattern_key:  # Older direct SQL can leave a whitespace-only pattern.
+            rules.append(
+                MatchingRule(
+                    kind=kind,
+                    pattern_key=pattern_key,
+                    match=RuleMatch(category_id=category_id, rule_id=rule_id),
+                )
+            )
+    return tuple(rules)
 
 
 async def change_priorities(

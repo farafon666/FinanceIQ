@@ -1,14 +1,83 @@
 """Versioned category text normalization, without HTTP or database state."""
 
 import unicodedata
+from uuid import uuid4
 
 import pytest
 
 from financeiq.modules.categories.domain import (
+    MatchingRule,
+    RuleMatch,
     category_text_v1,
+    find_first_match,
     normalize_category_name,
     normalize_rule_pattern,
 )
+from financeiq.shared.financial_evidence import TransactionKind
+
+
+def test_first_matching_rule_for_the_requested_kind() -> None:
+    income = RuleMatch(category_id=uuid4(), rule_id=uuid4())
+    first_expense = RuleMatch(category_id=uuid4(), rule_id=uuid4())
+    later_expense = RuleMatch(category_id=uuid4(), rule_id=uuid4())
+    rules = (
+        MatchingRule(kind="income", pattern_key="кафе", match=income),
+        MatchingRule(kind="expense", pattern_key="магазин", match=later_expense),
+        MatchingRule(kind="expense", pattern_key="кафе", match=first_expense),
+        MatchingRule(kind="expense", pattern_key="кафе у дома", match=later_expense),
+    )
+
+    assert find_first_match(rules, kind="expense", description="Кафе у дома") == (
+        first_expense
+    )
+    assert find_first_match(rules, kind="income", description="Кафе у дома") == income
+    assert find_first_match((), kind="income", description="Кафе у дома") is None
+
+
+@pytest.mark.parametrize("kind", ["transfer", "refund", "unclassified"])
+def test_matching_is_limited_to_income_and_expense(kind: TransactionKind) -> None:
+    match = RuleMatch(category_id=uuid4(), rule_id=uuid4())
+    rules = (
+        MatchingRule(kind="income", pattern_key="кафе", match=match),
+        MatchingRule(kind="expense", pattern_key="кафе", match=match),
+    )
+
+    assert find_first_match(rules, kind=kind, description="Кафе") is None
+
+
+@pytest.mark.parametrize(
+    ("description", "pattern", "expected"),
+    [
+        ("  ОПЛАТА\t\u00a0КАФЕ\nУ ДОМА  ", "оплата кафе у дома", True),
+        ("Cafe\u0301", "Café", True),
+        ("STRASSE", "Straße", True),
+        ("s" * 400, "ß" * 200, True),
+        ("Супермаркет", "маркет", True),
+        ("Ёлка", "елка", False),
+        ("Cafe", "Café", False),
+        ("Latte", "Lаtte", False),  # Cyrillic а in the pattern.
+        ("Скидка 10% _ * .", "10% _ * .", True),
+        ("Скидка 100 a b c", "%", False),
+        ("Скидка 100 a b c", "_", False),
+        ("Скидка 100 a b c", "*", False),
+        ("Скидка 100 a b c", ".", False),
+        ("", "кафе", False),
+        ("\t \u00a0\n", "кафе", False),
+    ],
+)
+def test_matching_uses_literal_normalized_substring(
+    description: str, pattern: str, expected: bool
+) -> None:
+    match = RuleMatch(category_id=uuid4(), rule_id=uuid4())
+    rules = (
+        MatchingRule(
+            kind="expense", pattern_key=category_text_v1(pattern), match=match
+        ),
+    )
+
+    assert find_first_match(rules, kind="expense", description=description) == (
+        match if expected else None
+    )
 
 
 @pytest.mark.parametrize(

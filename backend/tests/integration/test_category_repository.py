@@ -11,8 +11,17 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from financeiq.db.locks import lock_financial_owner
 from financeiq.db.session import create_session_factory, transaction
 from financeiq.modules.auth.repository import insert_user
+from financeiq.modules.categories.domain import RuleMatch, find_first_match
 from financeiq.modules.categories.models import Category
-from financeiq.modules.categories.repository import CategoryRepository, NewCategory
+from financeiq.modules.categories.repository import (
+    CategorizationRuleRepository,
+    CategoryRepository,
+    NewCategory,
+)
+from financeiq.modules.categories.rule_service import (
+    change_priorities,
+    load_matching_rules,
+)
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
 
@@ -115,3 +124,101 @@ async def test_duplicate_active_name_rolls_back_the_batch(
     async with sessions() as session, transaction(session):
         repository = CategoryRepository(session, user_id=owner)
         assert [row.id for row in await repository.list_categories()] == [original.id]
+
+
+async def test_matching_reads_eligible_owner_rules_in_current_priority_order(
+    financial_engine: AsyncEngine, owners: tuple[UUID, UUID]
+) -> None:
+    owner, other_owner = owners
+    sessions = create_session_factory(financial_engine)
+    async with sessions() as session, transaction(session):
+        (foreign_category,) = await CategoryRepository(
+            session, user_id=other_owner
+        ).create_categories([NewCategory("expense", "Foreign", "foreign")])
+        foreign_rule = await CategorizationRuleRepository(
+            session, user_id=other_owner
+        ).create_rule(
+            category_id=foreign_category.id, pattern="кафе", priority=1, is_active=True
+        )
+
+    async with sessions() as session, transaction(session):
+        archive, income, expense, other_expense = await CategoryRepository(
+            session, user_id=owner
+        ).create_categories(
+            [
+                NewCategory("expense", "Archive", "archive"),
+                NewCategory("income", "Income", "income"),
+                NewCategory("expense", "Expense", "expense"),
+                NewCategory("expense", "Other", "other"),
+            ]
+        )
+        rules = CategorizationRuleRepository(session, user_id=owner)
+        await rules.create_rule(
+            category_id=archive.id, pattern="кафе", priority=1, is_active=True
+        )
+        await rules.create_rule(
+            category_id=expense.id, pattern="кафе", priority=2, is_active=False
+        )
+        await rules.create_rule(
+            category_id=expense.id, pattern="\t\u00a0", priority=3, is_active=True
+        )
+        income_rule = await rules.create_rule(
+            category_id=income.id, pattern="кафе", priority=4, is_active=True
+        )
+        longer_rule = await rules.create_rule(
+            category_id=other_expense.id,
+            pattern="кафе у дома",
+            priority=20,
+            is_active=True,
+        )
+        shorter_rule = await rules.create_rule(
+            category_id=expense.id, pattern="  КАФЕ  ", priority=10, is_active=True
+        )
+
+    async with sessions() as session, transaction(session):
+        await lock_financial_owner(session, owner)
+        await session.execute(
+            update(Category)
+            .where(Category.user_id == owner, Category.id == archive.id)
+            .values(archived_at=func.clock_timestamp())
+        )
+
+    description = "\tКафе\u00a0у\nдома "
+    shorter_match = RuleMatch(category_id=expense.id, rule_id=shorter_rule.id)
+    longer_match = RuleMatch(category_id=other_expense.id, rule_id=longer_rule.id)
+    income_match = RuleMatch(category_id=income.id, rule_id=income_rule.id)
+    async with sessions() as session, transaction(session, read_only_snapshot=True):
+        initial_rules = await load_matching_rules(session, user_id=owner)
+        foreign_rules = await load_matching_rules(session, user_id=other_owner)
+        assert [rule.match for rule in initial_rules] == [
+            income_match,
+            shorter_match,
+            longer_match,
+        ]
+        assert find_first_match(
+            initial_rules, kind="expense", description=description
+        ) == (shorter_match)
+        assert find_first_match(
+            initial_rules, kind="income", description=description
+        ) == (income_match)
+        assert (
+            find_first_match(initial_rules, kind="expense", description="Прочее")
+            is None
+        )
+        assert find_first_match(
+            foreign_rules, kind="expense", description=description
+        ) == (RuleMatch(category_id=foreign_category.id, rule_id=foreign_rule.id))
+
+    async with sessions() as session:
+        await change_priorities(
+            session, user_id=owner, priorities={shorter_rule.id: 20, longer_rule.id: 10}
+        )
+        async with transaction(session, read_only_snapshot=True):
+            current_rules = await load_matching_rules(session, user_id=owner)
+
+    assert find_first_match(current_rules, kind="expense", description=description) == (
+        longer_match
+    )
+    assert find_first_match(initial_rules, kind="expense", description=description) == (
+        shorter_match
+    )

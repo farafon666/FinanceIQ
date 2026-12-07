@@ -91,6 +91,28 @@ class CategorizationRuleRepository:
         )
         return list(await self._session.scalars(statement))
 
+    async def list_rules_for_matching(self) -> list[tuple[UUID, UUID, str, str]]:
+        statement = (
+            select(
+                CategorizationRule.id,
+                CategorizationRule.category_id,
+                Category.kind,
+                CategorizationRule.pattern,
+            )
+            .join(
+                Category,
+                (Category.id == CategorizationRule.category_id)
+                & (Category.user_id == CategorizationRule.user_id),
+            )
+            .where(
+                CategorizationRule.user_id == self._user_id,
+                CategorizationRule.is_active.is_(True),
+                Category.archived_at.is_(None),
+            )
+            .order_by(CategorizationRule.priority)
+        )
+        return list((await self._session.execute(statement)).tuples())
+
     def _rule_scope(self, rule_id: UUID) -> ColumnElement[bool]:
         return (CategorizationRule.user_id == self._user_id) & (
             CategorizationRule.id == rule_id

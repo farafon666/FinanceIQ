@@ -1,4 +1,4 @@
-"""Personal categories and rules; matching and lifecycle services come later."""
+"""Persistence models for personal categories and categorization rules."""
 
 from datetime import datetime
 from uuid import UUID, uuid4
