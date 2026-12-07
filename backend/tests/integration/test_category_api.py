@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
@@ -28,6 +29,7 @@ pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
 AUTH = "/api/v1/auth"
 CATEGORIES = "/api/v1/categories"
 RULES = "/api/v1/categorization-rules"
+PRIORITIES = f"{RULES}/priorities"
 ORIGIN = "https://test"
 PASSWORD = "Synthetic category test password"
 
@@ -86,6 +88,23 @@ async def _create(
     return await client.post(
         CATEGORIES, json={"kind": kind, "name": name}, headers=_write_headers(client)
     )
+
+
+async def _create_rule(
+    client: httpx.AsyncClient, category_id: str, priority: int, *, active: bool = True
+) -> dict[str, Any]:
+    response = await client.post(
+        RULES,
+        json={
+            "category_id": category_id,
+            "pattern": "Synthetic pattern",
+            "priority": priority,
+            "is_active": active,
+        },
+        headers=_write_headers(client),
+    )
+    assert response.status_code == 201
+    return dict(response.json())
 
 
 async def test_list_detail_and_rename_include_archived_and_preserve_scope(
@@ -297,6 +316,15 @@ async def test_rules_can_change_target_and_activity_without_rewriting_history(
         )
         before = await snapshot(connection, fact)
 
+    reprioritized = await client.patch(
+        PRIORITIES,
+        json={"items": [{"rule_id": original["id"], "priority": 20}]},
+        headers=headers,
+    )
+    assert reprioritized.status_code == 200
+    original |= {"priority": 20}
+    assert reprioritized.json() == {"items": [original]}
+
     changes = {"category_id": income_id, "pattern": "Straße", "is_active": False}
     for _ in range(2):
         edited = await client.patch(url, json=changes, headers=headers)
@@ -307,6 +335,174 @@ async def test_rules_can_change_target_and_activity_without_rewriting_history(
     assert enabled.json() == original | changes | {"is_active": True}
     async with financial_engine.connect() as connection:
         assert await snapshot(connection, fact) == before
+
+
+async def test_rules_list_is_scoped_and_priority_swap_is_atomic(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, other = category_clients
+    response = await client.get(RULES)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"items": []}
+
+    expense = (await _create(client, "Synthetic expense")).json()["id"]
+    income = (await _create(client, "Synthetic income", kind="income")).json()["id"]
+    foreign_category = (await _create(other, "Synthetic foreign category")).json()["id"]
+    first = await _create_rule(client, expense, 20)
+    second = await _create_rule(client, income, 10)
+    disabled = await _create_rule(client, expense, 10, active=False)
+    foreign = await _create_rule(other, foreign_category, 10)
+    assert (await client.get(RULES)).json() == {
+        "items": [*sorted((second, disabled), key=lambda rule: rule["id"]), first]
+    }
+
+    body = {
+        "items": [
+            {"rule_id": first["id"], "priority": 10},
+            {"rule_id": second["id"], "priority": 20},
+            {"rule_id": disabled["id"], "priority": 20},
+        ]
+    }
+    tied = (second | {"priority": 20}, disabled | {"priority": 20})
+    expected = {
+        "items": [first | {"priority": 10}, *sorted(tied, key=lambda rule: rule["id"])]
+    }
+    for _ in range(2):
+        response = await client.patch(
+            PRIORITIES, json=body, headers=_write_headers(client)
+        )
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == expected
+
+    assert (await client.get(RULES)).json() == expected
+    assert (await other.get(RULES)).json() == {"items": [foreign]}
+
+
+async def test_priority_batch_rejects_conflicting_or_unowned_rules_without_changes(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, other = category_clients
+    expense = (await _create(client, "Synthetic expense")).json()["id"]
+    income = (await _create(client, "Synthetic income", kind="income")).json()["id"]
+    foreign_category = (await _create(other, "Synthetic foreign category")).json()["id"]
+    first = await _create_rule(client, expense, 10)
+    second = await _create_rule(client, expense, 20)
+    third = await _create_rule(client, income, 30)
+    foreign = await _create_rule(other, foreign_category, 10)
+    first_change = {"rule_id": first["id"], "priority": 40}
+    not_found = []
+    for rule_id, priority, status in (
+        (second["id"], 30, 409),
+        (second["id"], 40, 409),
+        (foreign["id"], 50, 404),
+        (str(uuid4()), 50, 404),
+    ):
+        response = await client.patch(
+            PRIORITIES,
+            json={"items": [first_change, {"rule_id": rule_id, "priority": priority}]},
+            headers=_write_headers(client),
+        )
+        assert response.status_code == status
+        if status == 404:
+            assert response.json()["error"]["code"] == "not_found"
+            not_found.append(response.json())
+        else:
+            assert response.json()["error"]["code"] == "rule_priority_conflict"
+        assert (await client.get(RULES)).json() == {"items": [first, second, third]}
+    assert not_found[0] == not_found[1]
+    assert (await other.get(RULES)).json() == {"items": [foreign]}
+
+
+async def test_priority_batch_validates_access_before_reading_the_body(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, _ = category_clients
+    category = (await _create(client, "Synthetic expense")).json()["id"]
+    rule = await _create_rule(client, category, 10)
+    item = {"rule_id": rule["id"], "priority": 2147483647}
+    headers = _write_headers(client)
+
+    for body, path in (
+        ({"items": []}, ["items"]),
+        ({"items": [item, item | {"priority": 1}]}, ["items"]),
+        ({"items": [item], "private-key": True}, []),
+        ({"items": [item | {"private-key": True}]}, ["items", 0]),
+        ({"items": [item | {"rule_id": "invalid"}]}, ["items", 0, "rule_id"]),
+        *(
+            ({"items": [item | {"priority": value}]}, ["items", 0, "priority"])
+            for value in (0, -1, 2147483648, 1.0, 1.5, True, "1", None)
+        ),
+    ):
+        response = await client.patch(PRIORITIES, json=body, headers=headers)
+        assert response.status_code == 422
+        error = response.json()["error"]
+        assert error["code"] == "validation_error"
+        assert error["fields"][0]["path"] == path
+        assert "private-key" not in response.text
+
+    for access, status in (({}, 403), ({"Origin": ORIGIN}, 403), (headers, 400)):
+        response = await client.patch(
+            PRIORITIES,
+            content=b"{",
+            headers=access | {"Content-Type": "application/json"},
+        )
+        assert response.status_code == status
+        assert response.headers["cache-control"] == "no-store"
+    response = await client.patch(PRIORITIES, content=b"{}", headers=headers)
+    assert response.status_code == 415
+    assert (await client.get(RULES)).json() == {"items": [rule]}
+
+    response = await client.patch(PRIORITIES, json={"items": [item]}, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"items": [rule | {"priority": 2147483647}]}
+    client.cookies.clear()
+    for method, route in (("GET", RULES), ("PATCH", PRIORITIES)):
+        response = await client.request(method, route, headers=headers, content=b"{")
+        assert response.status_code == 401
+        assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("activate", [False, True])
+async def test_concurrent_rule_writes_serialize_priority_changes(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient], activate: bool
+) -> None:
+    client, _ = category_clients
+    category = (await _create(client, "Synthetic expense")).json()["id"]
+    first = await _create_rule(client, category, 10)
+    second = await _create_rule(
+        client, category, 30 if activate else 20, active=not activate
+    )
+    headers = _write_headers(client)
+    first_write = client.patch(
+        PRIORITIES,
+        json={"items": [{"rule_id": first["id"], "priority": 30}]},
+        headers=headers,
+    )
+    if activate:
+        second_write = client.patch(
+            f"{RULES}/{second['id']}", json={"is_active": True}, headers=headers
+        )
+    else:
+        second_write = client.patch(
+            PRIORITIES,
+            json={"items": [{"rule_id": second["id"], "priority": 30}]},
+            headers=headers,
+        )
+
+    results = await asyncio.gather(first_write, second_write)
+    assert sorted(result.status_code for result in results) == [200, 409]
+    if results[0].status_code == 200:
+        conflict = results[1]
+        expected = [first | {"priority": 30}, second]
+    else:
+        conflict = results[0]
+        expected = [first, second | {"priority": 30, "is_active": True}]
+    assert conflict.json()["error"]["code"] == "rule_priority_conflict"
+    assert (await client.get(RULES)).json() == {
+        "items": sorted(expected, key=lambda rule: (rule["priority"], rule["id"]))
+    }
 
 
 async def test_rule_priority_conflicts_are_scoped_and_atomic(

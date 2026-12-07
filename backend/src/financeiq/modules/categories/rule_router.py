@@ -20,7 +20,9 @@ from financeiq.modules.auth.dependencies import (
 from financeiq.modules.categories import rule_service
 from financeiq.modules.categories.schemas import (
     RuleCreateRequest,
+    RuleListResponse,
     RulePatchRequest,
+    RulePrioritiesRequest,
     RuleResponse,
 )
 
@@ -31,11 +33,13 @@ router = APIRouter(
     route_class=SameOriginRoute,
 )
 
-_read_errors: dict[int | str, dict[str, Any]] = {
+_list_errors: dict[int | str, dict[str, Any]] = {
     401: {"model": ErrorResponse, "description": "Authentication required"},
+    500: {"model": ErrorResponse, "description": "Internal error"},
+}
+_read_errors = _list_errors | {
     404: {"model": ErrorResponse, "description": "Rule or target category not found"},
     422: {"model": ValidationErrorResponse, "description": "Invalid request fields"},
-    500: {"model": ErrorResponse, "description": "Internal error"},
 }
 _write_errors = _read_errors | {
     400: {"model": ErrorResponse, "description": "Invalid JSON"},
@@ -73,6 +77,14 @@ def _rule_error_responses() -> Iterator[None]:
             "rule_category_archived",
             "Для активного правила выберите активную категорию.",
         ) from None
+
+
+@router.get("", responses=_list_errors)
+async def read_rules(
+    current: CurrentSession, session: DatabaseSession
+) -> RuleListResponse:
+    rules = await rule_service.list_rules(session, user_id=current.user_id)
+    return RuleListResponse.model_validate({"items": rules})
 
 
 @router.get("/{rule_id}", responses=_read_errors)
@@ -120,6 +132,30 @@ async def post_rule(
         "read_rule", rule_id=rule.id
     )
     return RuleResponse.model_validate(rule)
+
+
+@router.patch(
+    "/priorities",
+    responses=_write_errors
+    | {
+        404: {"model": ErrorResponse, "description": "Rule not found"},
+        409: {"model": ErrorResponse, "description": "rule_priority_conflict"},
+    },
+    openapi_extra=json_request_body(RulePrioritiesRequest) | _write_headers,
+)
+async def patch_rule_priorities(
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> RuleListResponse:
+    payload = await read_json_model(request, RulePrioritiesRequest)
+    with _rule_error_responses():
+        rules = await rule_service.change_priorities(
+            session,
+            user_id=current.user_id,
+            priorities={item.rule_id: item.priority for item in payload.items},
+        )
+    return RuleListResponse.model_validate({"items": rules})
 
 
 @router.patch(

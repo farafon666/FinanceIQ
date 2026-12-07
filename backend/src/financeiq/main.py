@@ -38,6 +38,7 @@ from financeiq.modules.categories.schemas import (
     CategoryRenameRequest,
     RuleCreateRequest,
     RulePatchRequest,
+    RulePrioritiesRequest,
 )
 
 
@@ -57,9 +58,14 @@ class _FinanceIQAPI(FastAPI):
             CategoryRenameRequest,
             RuleCreateRequest,
             RulePatchRequest,
+            RulePrioritiesRequest,
         ):
             if model.__name__ not in schemas:
-                schemas[model.__name__] = model.model_json_schema()
+                body_schema = model.model_json_schema(
+                    ref_template="#/components/schemas/{model}"
+                )
+                schemas.update(body_schema.pop("$defs", {}))
+                schemas[model.__name__] = body_schema
         return schema
 
 

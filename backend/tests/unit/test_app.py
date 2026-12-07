@@ -84,6 +84,7 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/categories",
                         "/api/v1/categories/{category_id}",
                         "/api/v1/categorization-rules",
+                        "/api/v1/categorization-rules/priorities",
                         "/api/v1/categorization-rules/{rule_id}",
                     },
                 )
@@ -128,12 +129,16 @@ class ApplicationTests(unittest.TestCase):
     def test_categorization_rules_openapi_describes_protected_writes(self) -> None:
         schema = create_app().openapi()
         collection = schema["paths"]["/api/v1/categorization-rules"]
+        priorities = schema["paths"]["/api/v1/categorization-rules/priorities"]
         detail = schema["paths"]["/api/v1/categorization-rules/{rule_id}"]
-        self.assertEqual(set(collection), {"post"})
+        self.assertEqual(set(collection), {"get", "post"})
+        self.assertEqual(set(priorities), {"patch"})
         self.assertEqual(set(detail), {"get", "patch"})
+        self.assertIn("APIKeyCookie", collection["get"]["security"][0])
         self.assertIn("APIKeyCookie", detail["get"]["security"][0])
         for operation, status, fields in (
             (collection["post"], "201", {"category_id", "pattern", "priority"}),
+            (priorities["patch"], "200", {"items"}),
             (detail["patch"], "200", set()),
         ):
             self.assertIn("APIKeyCookie", operation["security"][0])
@@ -156,6 +161,23 @@ class ApplicationTests(unittest.TestCase):
             {name: field["type"] for name, field in patch_model["properties"].items()},
             {"category_id": "string", "pattern": "string", "is_active": "boolean"},
         )
+        models = schema["components"]["schemas"]
+        payload = models["RulePrioritiesRequest"]["properties"]["items"]
+        self.assertEqual(payload["minItems"], 1)
+        item_ref = payload["items"]["$ref"]
+        self.assertTrue(item_ref.startswith("#/components/schemas/"))
+        item = models[item_ref.rsplit("/", 1)[1]]
+        self.assertFalse(item["additionalProperties"])
+        self.assertEqual(set(item["required"]), {"rule_id", "priority"})
+        self.assertEqual(item["properties"]["rule_id"]["format"], "uuid")
+        priority = item["properties"]["priority"]
+        self.assertEqual(priority["type"], "integer")
+        self.assertEqual((priority["minimum"], priority["maximum"]), (1, 2147483647))
+        for operation in (collection["get"], priorities["patch"]):
+            body = operation["responses"]["200"]["content"]["application/json"]
+            self.assertEqual(
+                body["schema"]["$ref"], "#/components/schemas/RuleListResponse"
+            )
 
     def test_registration_openapi_uses_the_public_error_models(self) -> None:
         with TestClient(create_app()) as client:

@@ -50,16 +50,17 @@ class CategoryListResponse(BaseModel):
     items: list[CategoryResponse]
 
 
-_RuleCategoryId = Annotated[UUID, Field(strict=False)]
+_JsonUUID = Annotated[UUID, Field(strict=False)]
 _RulePattern = Annotated[str, Field(min_length=1, max_length=200)]
+_RulePriority = Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
 class RuleCreateRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
-    category_id: _RuleCategoryId
+    category_id: _JsonUUID
     pattern: _RulePattern
-    priority: int = Field(ge=1, le=2_147_483_647)
+    priority: _RulePriority
     is_active: bool = True
 
 
@@ -72,7 +73,7 @@ class RuleCreateRequest(BaseModel):
     )
 )
 class _RulePatchFields(TypedDict, total=False):
-    category_id: _RuleCategoryId
+    category_id: _JsonUUID
     pattern: _RulePattern
     is_active: bool
 
@@ -93,6 +94,28 @@ class RulePatchRequest(RootModel[_RulePatchFields]):
         return handler.resolve_ref_schema(schema) | {"title": cls.__name__}
 
 
+class RulePriorityUpdate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    rule_id: _JsonUUID
+    priority: _RulePriority
+
+
+class RulePrioritiesRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    items: list[RulePriorityUpdate] = Field(min_length=1)
+
+    @field_validator("items")
+    @classmethod
+    def _unique_rule_ids(
+        cls, items: list[RulePriorityUpdate]
+    ) -> list[RulePriorityUpdate]:
+        if len({item.rule_id for item in items}) != len(items):
+            raise ValueError("Rule IDs must be unique.")
+        return items
+
+
 class RuleResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -107,3 +130,7 @@ class RuleResponse(BaseModel):
     @classmethod
     def _as_utc(cls, value: datetime) -> datetime:
         return value.astimezone(UTC)
+
+
+class RuleListResponse(BaseModel):
+    items: list[RuleResponse]

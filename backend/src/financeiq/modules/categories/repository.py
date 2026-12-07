@@ -82,6 +82,15 @@ class CategorizationRuleRepository:
         self._session = session
         self._user_id = user_id
 
+    async def list_rules(self) -> list[CategorizationRule]:
+        statement = (
+            select(CategorizationRule)
+            .where(CategorizationRule.user_id == self._user_id)
+            .order_by(CategorizationRule.priority, CategorizationRule.id)
+            .execution_options(populate_existing=True)
+        )
+        return list(await self._session.scalars(statement))
+
     def _rule_scope(self, rule_id: UUID) -> ColumnElement[bool]:
         return (CategorizationRule.user_id == self._user_id) & (
             CategorizationRule.id == rule_id
@@ -131,3 +140,11 @@ class CategorizationRuleRepository:
             .execution_options(populate_existing=True)
         )
         return (await self._session.scalars(statement)).one()
+
+    async def update_priorities(self, priorities: dict[UUID, int]) -> None:
+        for rule_id, priority in sorted(priorities.items()):
+            await self._session.execute(
+                update(CategorizationRule)
+                .where(self._rule_scope(rule_id))
+                .values(priority=priority)
+            )

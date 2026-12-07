@@ -1,4 +1,4 @@
-"""Create and edit one owner's categorization rules."""
+"""Read and manage one owner's categorization rules."""
 
 from collections.abc import Awaitable, Callable
 from uuid import UUID
@@ -39,12 +39,12 @@ def _validated_pattern(pattern: str) -> str:
         raise InvalidRulePattern from None
 
 
-async def _write_rule(
+async def _write_rules[Result](
     session: AsyncSession,
     user_id: UUID,
-    command: Callable[[], Awaitable[CategorizationRule]],
-) -> CategorizationRule:
-    async def write_once() -> CategorizationRule:
+    command: Callable[[], Awaitable[Result]],
+) -> Result:
+    async def write_once() -> Result:
         async with transaction(session):
             await lock_financial_owner(session, user_id)
             return await command()
@@ -91,6 +91,43 @@ async def get_rule(
         return rule
 
 
+async def list_rules(
+    session: AsyncSession, *, user_id: UUID
+) -> list[CategorizationRule]:
+    async with transaction(session):
+        return await CategorizationRuleRepository(session, user_id=user_id).list_rules()
+
+
+async def change_priorities(
+    session: AsyncSession, *, user_id: UUID, priorities: dict[UUID, int]
+) -> list[CategorizationRule]:
+    async def reorder() -> list[CategorizationRule]:
+        repository = CategorizationRuleRepository(session, user_id=user_id)
+        rules = await repository.list_rules()
+        rules_by_id = {rule.id: rule for rule in rules}
+        if priorities.keys() - rules_by_id.keys():
+            raise RuleResourceNotFound
+
+        active_priorities = [
+            priorities.get(rule.id, rule.priority) for rule in rules if rule.is_active
+        ]
+        if len(set(active_priorities)) != len(active_priorities):
+            raise RulePriorityConflict
+
+        changes = {
+            rule_id: priority
+            for rule_id, priority in priorities.items()
+            if rules_by_id[rule_id].priority != priority
+        }
+        if not changes:
+            return rules
+        await lock_financial_rows(session, user_id, rule_ids=changes.keys())
+        await repository.update_priorities(changes)
+        return await repository.list_rules()
+
+    return await _write_rules(session, user_id, reorder)
+
+
 async def create_rule(
     session: AsyncSession,
     *,
@@ -114,7 +151,7 @@ async def create_rule(
             is_active=is_active,
         )
 
-    return await _write_rule(session, user_id, create)
+    return await _write_rules(session, user_id, create)
 
 
 async def edit_rule(
@@ -156,4 +193,4 @@ async def edit_rule(
             is_active=updated_active,
         )
 
-    return await _write_rule(session, user_id, edit)
+    return await _write_rules(session, user_id, edit)
