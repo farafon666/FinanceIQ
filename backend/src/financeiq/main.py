@@ -40,6 +40,7 @@ from financeiq.modules.categories.schemas import (
     RulePatchRequest,
     RulePrioritiesRequest,
 )
+from financeiq.modules.transactions.router import TRANSACTIONS_PREFIX
 
 
 class _FinanceIQAPI(FastAPI):
@@ -134,6 +135,7 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
             API_PREFIX + ACCOUNTS_PREFIX,
             API_PREFIX + CATEGORIES_PREFIX,
             API_PREFIX + CATEGORIZATION_RULES_PREFIX,
+            API_PREFIX + TRANSACTIONS_PREFIX,
         ),
     )
     app.include_router(create_router())

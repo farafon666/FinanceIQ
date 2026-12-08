@@ -88,6 +88,8 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/categorization-rules",
                         "/api/v1/categorization-rules/priorities",
                         "/api/v1/categorization-rules/{rule_id}",
+                        "/api/v1/transactions",
+                        "/api/v1/transactions/{transaction_id}",
                     },
                 )
                 operation = schema["paths"]["/api/v1/health"]["get"]

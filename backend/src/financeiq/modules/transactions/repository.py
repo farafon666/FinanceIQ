@@ -2,17 +2,49 @@
 
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import Select, select, tuple_
+from sqlalchemy import Select, and_, case, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from financeiq.modules.transactions.models import Transaction
+from financeiq.shared.financial_evidence import TransactionKind
+
+_original = aliased(Transaction, name="refund_original")
+_effective_category_id = case(
+    (Transaction.refund_of_transaction_id.is_not(None), _original.category_id),
+    else_=Transaction.category_id,
+)
+
+
+@dataclass(frozen=True)
+class TransactionView:
+    id: UUID
+    account_id: UUID
+    occurred_on: date
+    amount: Decimal
+    description: str
+    kind: str
+    category_id: UUID | None
+
+
+@dataclass(frozen=True)
+class TransactionFilters:
+    start_date: date | None = None
+    end_date: date | None = None
+    account_id: UUID | None = None
+    category_id: UUID | None = None
+    kind: TransactionKind | None = None
+
+
+_NO_FILTERS = TransactionFilters()
 
 
 @dataclass(frozen=True)
 class TransactionPage:
-    items: list[Transaction]
+    items: list[TransactionView]
     next_position: tuple[date, UUID] | None
 
 
@@ -21,18 +53,43 @@ class TransactionRepository:
         self._session = session
         self._user_id = user_id
 
-    def _active_transactions(self) -> Select[tuple[Transaction]]:
-        return select(Transaction).where(
-            Transaction.user_id == self._user_id,
-            Transaction.cancelled_by_id.is_(None),
+    def _active_transactions(
+        self,
+    ) -> Select[tuple[UUID, UUID, date, Decimal, str, str, UUID | None]]:
+        return (
+            select(
+                Transaction.id,
+                Transaction.account_id,
+                Transaction.occurred_on,
+                Transaction.amount,
+                Transaction.description,
+                Transaction.kind,
+                _effective_category_id,
+            )
+            .outerjoin(
+                _original,
+                and_(
+                    _original.user_id == Transaction.user_id,
+                    _original.id == Transaction.refund_of_transaction_id,
+                ),
+            )
+            .where(
+                Transaction.user_id == self._user_id,
+                Transaction.cancelled_by_id.is_(None),
+            )
         )
 
-    async def get_transaction(self, transaction_id: UUID) -> Transaction | None:
+    async def get_transaction(self, transaction_id: UUID) -> TransactionView | None:
         statement = self._active_transactions().where(Transaction.id == transaction_id)
-        return (await self._session.scalars(statement)).one_or_none()
+        row = (await self._session.execute(statement)).tuples().one_or_none()
+        return None if row is None else TransactionView(*row)
 
     async def list_transactions(
-        self, *, after: tuple[date, UUID] | None = None, limit: int = 50
+        self,
+        *,
+        filters: TransactionFilters = _NO_FILTERS,
+        after: tuple[date, UUID] | None = None,
+        limit: int = 50,
     ) -> TransactionPage:
         if not 1 <= limit <= 100:
             raise ValueError("Transaction page size must be from 1 to 100.")
@@ -42,12 +99,23 @@ class TransactionRepository:
             .order_by(Transaction.occurred_on.desc(), Transaction.id.desc())
             .limit(limit + 1)
         )
+        if filters.start_date is not None:
+            statement = statement.where(Transaction.occurred_on >= filters.start_date)
+        if filters.end_date is not None:
+            statement = statement.where(Transaction.occurred_on < filters.end_date)
+        if filters.account_id is not None:
+            statement = statement.where(Transaction.account_id == filters.account_id)
+        if filters.category_id is not None:
+            statement = statement.where(_effective_category_id == filters.category_id)
+        if filters.kind is not None:
+            statement = statement.where(Transaction.kind == filters.kind)
         if after is not None:
             statement = statement.where(
                 tuple_(Transaction.occurred_on, Transaction.id) < after
             )
 
-        items = list(await self._session.scalars(statement))
+        rows = (await self._session.execute(statement)).tuples()
+        items = [TransactionView(*row) for row in rows]
         if len(items) <= limit:
             return TransactionPage(items=items, next_position=None)
 

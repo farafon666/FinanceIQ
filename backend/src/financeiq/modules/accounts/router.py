@@ -12,12 +12,12 @@ from financeiq.api.dependencies import DatabaseSession
 from financeiq.api.errors import ErrorResponse, ValidationErrorResponse
 from financeiq.api.json_body import json_request_body, read_json_model
 from financeiq.api.origin import SameOriginRoute
+from financeiq.api.pagination import ListCursor, read_list_cursor
+from financeiq.api.scalars import CalendarDate
 from financeiq.modules.accounts import service
 from financeiq.modules.accounts.history_cursor import (
-    HistoryListCursor,
     HistoryPreviewCursor,
     history_cursor_scope,
-    read_history_cursor,
 )
 from financeiq.modules.accounts.repository import ConfirmedHistory
 from financeiq.modules.accounts.schemas import (
@@ -31,7 +31,6 @@ from financeiq.modules.accounts.schemas import (
     BalanceConfirmationResponse,
     BalanceCorrectionRequest,
     BalanceDate,
-    CalendarDate,
     HistoryConfirmationDetail,
     HistoryConfirmationList,
     HistoryConfirmationRequest,
@@ -439,7 +438,7 @@ async def read_history_preview(
     scope = history_cursor_scope(
         "preview", current.user_id, account_id, start_date, end_date
     )
-    position = read_history_cursor(cursor, HistoryPreviewCursor, scope)
+    position = read_list_cursor(cursor, HistoryPreviewCursor, scope)
     with _history_errors("query"):
         preview = await service.review_history(
             session,
@@ -484,7 +483,7 @@ async def list_history_confirmations(
     cursor: str | None = None,
 ) -> HistoryConfirmationList:
     scope = history_cursor_scope("list", current.user_id, account_id)
-    position = read_history_cursor(cursor, HistoryListCursor, scope)
+    position = read_list_cursor(cursor, ListCursor, scope)
     with _history_errors():
         records = await service.history_confirmations(
             session,
@@ -497,7 +496,7 @@ async def list_history_confirmations(
     next_cursor = None
     if len(records) > limit:
         last = items[-1]
-        next_cursor = HistoryListCursor(
+        next_cursor = ListCursor(
             scope=scope, day=last.start_date, id=last.confirmation_id
         ).encode()
     return HistoryConfirmationList(

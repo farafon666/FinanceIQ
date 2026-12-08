@@ -20,6 +20,7 @@ ACCOUNTS = "/api/v1/accounts"
 ACCOUNT = f"{ACCOUNTS}/{UUID(int=3)}"
 BALANCE = f"{ACCOUNT}/balance-confirmations/2026-11-25"
 HISTORY = f"{ACCOUNT}/history-confirmations"
+TRANSACTIONS = "/api/v1/transactions"
 COOKIE = "__Host-financeiq-session"
 ORIGIN = "https://test"
 SESSION_TOKEN = encode_token(b"s" * 32)
@@ -858,3 +859,111 @@ def test_openapi_describes_history_confirmations(client: TestClient) -> None:
     }
     assert model["properties"]["history_complete"]["const"] is True
     assert model["properties"]["observed_facts_digest"]["pattern"] == r"^[0-9a-f]{64}$"
+
+
+def test_openapi_describes_transaction_reads(client: TestClient) -> None:
+    schema = client.get("/api/v1/openapi.json").json()
+    collection = schema["paths"][TRANSACTIONS]
+    detail = schema["paths"][f"{TRANSACTIONS}/{{transaction_id}}"]
+    assert set(collection) == set(detail) == {"get"}
+    listing = collection["get"]
+    assert set(listing["responses"]) == {"200", "401", "422", "500"}
+    assert set(detail["get"]["responses"]) == {"200", "401", "404", "422", "500"}
+    for operation in (listing, detail["get"]):
+        scheme = next(iter(operation["security"][0]))
+        assert schema["components"]["securitySchemes"][scheme]["name"] == COOKIE
+        assert operation["responses"]["422"]["content"]["application/json"][
+            "schema"
+        ] == {"$ref": "#/components/schemas/ValidationErrorResponse"}
+
+    params = {param["name"]: param for param in listing["parameters"]}
+    assert set(params) == {
+        "start_date",
+        "end_date",
+        "account_id",
+        "category_id",
+        "kind",
+        "cursor",
+        "limit",
+    }
+    assert all(not param["required"] for param in params.values())
+    assert params["start_date"]["schema"]["anyOf"][0]["format"] == "date"
+    assert params["end_date"]["schema"]["anyOf"][0]["format"] == "date"
+    assert params["limit"]["schema"]["default"] == 50
+    assert params["limit"]["schema"]["minimum"] == 1
+    assert params["limit"]["schema"]["maximum"] == 100
+    models = schema["components"]["schemas"]
+    assert models["TransactionListResponse"]["properties"]["items"]["items"] == {
+        "$ref": "#/components/schemas/TransactionResponse"
+    }
+    fields = models["TransactionResponse"]["properties"]
+    assert fields["occurred_on"]["format"] == "date"
+    assert fields["amount"]["type"] == "string"
+
+
+def test_transaction_reads_require_a_session(client: TestClient) -> None:
+    for path in (TRANSACTIONS, f"{TRANSACTIONS}/{UUID(int=4)}"):
+        response = client.get(path)
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "authentication_required"
+        assert response.headers["cache-control"] == "no-store"
+        response = client.post(path)
+        assert response.status_code == 405
+        assert response.headers["allow"] == "GET"
+        assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("params", "field", "code"),
+    [
+        ({"start_date": "2026-02-29"}, ["start_date"], "validation_error"),
+        ({"end_date": "2026-10-01T00:00:00Z"}, ["end_date"], "validation_error"),
+        (
+            {"start_date": "2026-10-02", "end_date": "2026-10-02"},
+            ["end_date"],
+            "validation_error",
+        ),
+        (
+            {"start_date": "2026-10-02", "end_date": "2026-10-01"},
+            ["end_date"],
+            "validation_error",
+        ),
+        ({"account_id": "private-marker"}, ["account_id"], "validation_error"),
+        ({"category_id": "private-marker"}, ["category_id"], "validation_error"),
+        ({"kind": "private-marker"}, ["kind"], "validation_error"),
+        ({"private-marker": "private-marker"}, [], "validation_error"),
+        ({"limit": "0"}, ["limit"], "validation_error"),
+        ({"limit": "101"}, ["limit"], "validation_error"),
+        ({"cursor": ""}, ["cursor"], "invalid_cursor"),
+        ({"cursor": "private-marker"}, ["cursor"], "invalid_cursor"),
+        ({"cursor": "x" * 513}, ["cursor"], "invalid_cursor"),
+    ],
+)
+def test_transaction_list_validates_query(
+    client: TestClient,
+    session_headers: dict[str, str],
+    params: dict[str, str],
+    field: list[str],
+    code: str,
+) -> None:
+    response = client.get(TRANSACTIONS, headers=session_headers, params=params)
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == code
+    assert len(error["fields"]) == 1
+    assert error["fields"][0]["location"] == "query"
+    assert error["fields"][0]["path"] == field
+    assert response.headers["cache-control"] == "no-store"
+    assert "private-marker" not in response.text
+
+
+def test_transaction_detail_rejects_invalid_id(
+    client: TestClient, session_headers: dict[str, str]
+) -> None:
+    response = client.get(f"{TRANSACTIONS}/private-marker", headers=session_headers)
+    assert response.status_code == 422
+    assert response.json()["error"]["fields"] == [
+        {"location": "path", "path": ["transaction_id"], "code": "invalid_type"}
+    ]
+    assert response.headers["cache-control"] == "no-store"
+    assert "private-marker" not in response.text

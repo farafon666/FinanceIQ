@@ -11,11 +11,11 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
-    PlainSerializer,
     field_serializer,
     field_validator,
 )
 
+from financeiq.api.scalars import CalendarDate, MoneyAmount
 from financeiq.modules.accounts.service import BalanceStatus, BalanceUnavailableReason
 from financeiq.shared.money import format_money, parse_stored_money
 
@@ -75,29 +75,13 @@ class AccountListResponse(BaseModel):
     items: list[AccountResponse]
 
 
-def _parse_calendar_date(value: object) -> date:
-    if isinstance(value, str):
-        try:
-            day = date.fromisoformat(value)
-        except ValueError:
-            pass
-        else:
-            if day.isoformat() == value:
-                return day
-    raise ValueError("Expected a calendar date in YYYY-MM-DD format.")
-
-
 def _require_eod_consent(value: object) -> Literal[True]:
     if value is not True:
         raise ValueError("The statement balance at end of day must be confirmed.")
     return True
 
 
-CalendarDate = Annotated[date, BeforeValidator(_parse_calendar_date)]
 BalanceDate = CalendarDate
-
-
-_BalanceAmount = Annotated[Decimal, PlainSerializer(format_money, return_type=str)]
 
 
 class BalanceAnchorResponse(BaseModel):
@@ -111,8 +95,8 @@ class BalanceDiscrepancyResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     previous_anchor: BalanceAnchorResponse
-    estimated_balance: _BalanceAmount
-    difference: _BalanceAmount
+    estimated_balance: MoneyAmount
+    difference: MoneyAmount
 
 
 class AccountBalanceResponse(BaseModel):
@@ -120,7 +104,7 @@ class AccountBalanceResponse(BaseModel):
     balance_date: date
     currency_code: Literal["RUB"]
     status: BalanceStatus
-    balance: _BalanceAmount | None
+    balance: MoneyAmount | None
     anchor: BalanceAnchorResponse | None
     reason: BalanceUnavailableReason | None
     discrepancy: BalanceDiscrepancyResponse | None
