@@ -19,11 +19,14 @@ from financeiq.main import create_app
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
 from financeiq.modules.auth.passwords import hash_password
 from financeiq.modules.auth.repository import insert_user
+from financeiq.modules.categories.domain import RuleMatch, find_first_match
 from financeiq.modules.categories.models import CategorizationRule, Category
 from financeiq.modules.categories.repository import (
     CategorizationRuleRepository,
     CategoryRepository,
 )
+from financeiq.modules.categories.rule_service import load_matching_rules
+from financeiq.shared.financial_evidence import TransactionKind
 from tests.support.financial import book, cancel, classify, confirmation, snapshot
 from tests.support.postgres import TestPostgres
 
@@ -621,6 +624,58 @@ async def test_rules_can_change_target_and_activity_without_rewriting_history(
     assert enabled.json() == original | changes | {"is_active": True}
     async with financial_engine.connect() as connection:
         assert await snapshot(connection, fact) == before
+
+
+async def test_rule_activity_changes_matching_for_the_owner_and_kind(
+    category_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = category_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    other_owner = UUID((await other.get(f"{AUTH}/me")).json()["id"])
+    sessions = create_session_factory(financial_engine)
+    description = "Payment for synthetic pattern"
+
+    async def create_match(
+        client: httpx.AsyncClient, name: str, priority: int, *, kind: str = "expense"
+    ) -> RuleMatch:
+        category = await _create(client, name, kind=kind)
+        assert category.status_code == 201
+        category_id = category.json()["id"]
+        rule = await _create_rule(client, category_id, priority)
+        return RuleMatch(category_id=UUID(category_id), rule_id=UUID(rule["id"]))
+
+    async def find_match(user_id: UUID, kind: TransactionKind) -> RuleMatch | None:
+        async with sessions() as session, transaction(session, read_only_snapshot=True):
+            rules = await load_matching_rules(session, user_id=user_id)
+        return find_first_match(rules, kind=kind, description=description)
+
+    async def set_activity(rule: RuleMatch, *, is_active: bool) -> None:
+        response = await client.patch(
+            f"{RULES}/{rule.rule_id}",
+            json={"is_active": is_active},
+            headers=_write_headers(client),
+        )
+        assert response.status_code == 200
+        assert response.json()["is_active"] is is_active
+
+    fallback = await create_match(client, "Fallback expense", 20)
+    primary = await create_match(client, "Primary expense", 10)
+    income = await create_match(client, "Matching income", 5, kind="income")
+    foreign = await create_match(other, "Foreign expense", 1)
+
+    assert await find_match(owner, "expense") == primary
+
+    await set_activity(primary, is_active=False)
+    assert await find_match(owner, "expense") == fallback
+
+    await set_activity(fallback, is_active=False)
+    assert await find_match(owner, "expense") is None
+    assert await find_match(owner, "income") == income
+    assert await find_match(other_owner, "expense") == foreign
+
+    await set_activity(primary, is_active=True)
+    assert await find_match(owner, "expense") == primary
 
 
 async def test_rules_list_is_scoped_and_priority_swap_is_atomic(
