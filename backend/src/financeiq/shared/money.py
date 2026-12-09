@@ -12,7 +12,12 @@ _ZERO = Decimal("0.00")
 def parse_stored_money(value: object) -> Decimal:
     if not isinstance(value, str) or _MONEY.fullmatch(value) is None:
         raise ValueError("Expected a decimal string.")
-    amount = Decimal(value)
+    return validate_stored_money(Decimal(value))
+
+
+def validate_stored_money(amount: Decimal) -> Decimal:
+    if not isinstance(amount, Decimal) or not amount.is_finite():
+        raise ValueError("Expected a finite decimal amount.")
     if amount.copy_abs() > _MAX_STORED:
         raise ValueError("Amount exceeds the storage range.")
     cents = amount.quantize(_CENT, context=Context(prec=18))

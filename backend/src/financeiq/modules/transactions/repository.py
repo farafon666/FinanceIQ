@@ -1,5 +1,6 @@
-"""Read active transactions for a verified owner in the caller's transaction."""
+"""Store and read transactions for a verified owner in the caller's transaction."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -9,8 +10,10 @@ from sqlalchemy import Select, and_, case, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from financeiq.db.financial_actions import FinancialActionTransaction
+from financeiq.modules.transactions.contracts import NewImportedFact
 from financeiq.modules.transactions.models import Transaction
-from financeiq.shared.financial_evidence import TransactionKind
+from financeiq.shared.financial_evidence import TransactionKind, TransactionState
 
 _original = aliased(Transaction, name="refund_original")
 _effective_category_id = case(
@@ -52,6 +55,39 @@ class TransactionRepository:
     def __init__(self, session: AsyncSession, *, user_id: UUID) -> None:
         self._session = session
         self._user_id = user_id
+
+    async def insert_imported_facts(
+        self, *, action_id: UUID, facts: Sequence[NewImportedFact]
+    ) -> None:
+        records = [
+            Transaction(
+                id=fact.id,
+                user_id=self._user_id,
+                account_id=fact.account_id,
+                source_movement_id=fact.source_movement_id,
+                occurred_on=fact.occurred_on,
+                amount=fact.amount,
+                description=fact.description,
+                kind=fact.kind,
+                last_action_id=action_id,
+            )
+            for fact in facts
+        ]
+        self._session.add_all(records)
+        await self._session.flush()
+        self._session.add_all(
+            FinancialActionTransaction(
+                user_id=self._user_id,
+                action_id=action_id,
+                transaction_id=record.id,
+                before_state={},
+                after_state=TransactionState.model_validate(
+                    record, from_attributes=True
+                ).model_dump(mode="json"),
+            )
+            for record in records
+        )
+        await self._session.flush()
 
     def _active_transactions(
         self,
