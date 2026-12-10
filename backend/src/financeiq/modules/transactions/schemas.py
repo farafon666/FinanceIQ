@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from financeiq.api.scalars import CalendarDate, MoneyAmount
-from financeiq.modules.transactions.contracts import BasicTransactionKind
+from financeiq.modules.transactions.contracts import BasicTransactionKind, TransferSide
 from financeiq.shared.financial_evidence import TransactionKind
 
 
@@ -73,6 +73,43 @@ class TransactionKindRequest(BaseModel):
 
 class TransactionKindResponse(TransactionCategoryResponse):
     kind: BasicTransactionKind
+
+
+class TransferCounterpartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    transaction_id: UUID
+    expected_revision: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+
+class TransferConfirmationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    request_id: UUID
+    expected_revision: int = Field(strict=True, gt=0, le=2**63 - 1)
+    own_accounts: Literal[True]
+    counterpart: TransferCounterpartRequest | None = None
+    clear_categories: bool = Field(
+        default=False,
+        strict=True,
+        description="Explicitly remove the assigned categories on the selected sides.",
+    )
+
+    @field_validator("own_accounts", mode="before")
+    @classmethod
+    def require_consent(cls, value: object) -> Literal[True]:
+        if value is not True:
+            raise ValueError("Confirm that both accounts belong to you.")
+        return value
+
+
+class TransferConfirmationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    transfer_link_id: UUID
+    status: Literal["matched", "unmatched"]
+    outgoing: TransferSide | None
+    incoming: TransferSide | None
 
 
 class TransactionResponse(TransactionCategoryResponse):

@@ -95,6 +95,33 @@ async def change_kind(
     )
 
 
+async def confirm_transfer(
+    client: httpx.AsyncClient,
+    transaction_id: UUID,
+    revision: int = 1,
+    *,
+    request_id: UUID | None = None,
+    counterpart: tuple[UUID, int] | None = None,
+    clear_categories: bool = False,
+) -> httpx.Response:
+    payload: dict[str, object] = {
+        "request_id": str(request_id or uuid4()),
+        "expected_revision": revision,
+        "own_accounts": True,
+        "clear_categories": clear_categories,
+    }
+    if counterpart is not None:
+        payload["counterpart"] = {
+            "transaction_id": str(counterpart[0]),
+            "expected_revision": counterpart[1],
+        }
+    return await client.post(
+        f"{TRANSACTIONS}/{transaction_id}/confirm-transfer",
+        headers=write_headers(client),
+        json=payload,
+    )
+
+
 @pytest_asyncio.fixture
 async def transaction_clients(
     runtime_postgres: TestPostgres,
@@ -989,6 +1016,323 @@ async def test_concurrent_kind_changes_apply_one_revision(
             )
             == 2
         )
+
+
+@pytest.mark.parametrize(
+    ("amount", "role"), [("-100.00", "outgoing"), ("100.00", "incoming")]
+)
+async def test_confirm_one_transfer_side_and_replay_after_cancellation(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    amount: str,
+    role: str,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        value = await book(connection, (amount,), owner=owner)
+        fact = value.facts[0]
+        before = await snapshot(connection, fact)
+
+    request_id = uuid4()
+    confirmed = await confirm_transfer(client, fact, request_id=request_id)
+    assert confirmed.status_code == 200
+    assert confirmed.headers["cache-control"] == "no-store"
+    result = confirmed.json()
+    assert result == {
+        "transfer_link_id": result["transfer_link_id"],
+        "status": "unmatched",
+        "outgoing": None,
+        "incoming": None,
+    } | {role: {"id": str(fact), "revision": 2}}
+    assert (await confirm_transfer(client, fact, 2)).status_code == 409
+    assert (
+        await confirm_transfer(client, fact, 2, request_id=request_id)
+    ).status_code == 409
+    assert (
+        await confirm_transfer(client, fact, request_id=value.action)
+    ).status_code == 409
+
+    async with financial_engine.begin() as connection:
+        record = (
+            await connection.execute(
+                text(
+                    "SELECT l.id,l.outgoing_transaction_id,l.incoming_transaction_id,"
+                    "a.id AS action_id,a.action_type,a.details,i.before_state,i.after_state "
+                    "FROM transfer_links l "
+                    "JOIN financial_actions a ON a.id=l.confirmation_action_id "
+                    "JOIN financial_action_transactions i ON i.action_id=a.id "
+                    "WHERE a.request_id=:request_id"
+                ),
+                {"request_id": request_id},
+            )
+        ).one()
+        assert str(record.id) == result["transfer_link_id"]
+        assert getattr(record, f"{role}_transaction_id") == fact
+        assert record.action_type == "confirm_transfer"
+        plan = record.details["accepted_plan"]
+        assert plan["consents"] == ["own_accounts"]
+        assert plan["parameters"]["transfer_links"] == [
+            {
+                "id": str(record.id),
+                "outgoing_transaction_id": str(fact) if role == "outgoing" else None,
+                "incoming_transaction_id": str(fact) if role == "incoming" else None,
+            }
+        ]
+        assert record.before_state == before
+        assert record.after_state == before | {
+            "kind": "transfer",
+            "revision": 2,
+            "last_action_id": str(record.action_id),
+        }
+        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 1
+        await cancel(connection, value)
+    assert (await confirm_transfer(client, fact, 2)).status_code == 404
+    replay = await confirm_transfer(client, fact, request_id=request_id)
+    assert replay.status_code == 200 and replay.json() == result
+
+
+async def test_confirm_transfer_pair_on_different_dates_and_clear_category(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    category_id = await create_category(client, "income")
+    async with financial_engine.begin() as connection:
+        outgoing = await book(connection, ("-100.10",), owner=owner)
+        incoming = await book(
+            connection, ("100.10",), owner=owner, occurred_on="2026-10-02"
+        )
+        history = await confirmation(connection, outgoing)
+        balance = await confirmation(connection, outgoing, balance=True)
+        out_id, in_id = outgoing.facts[0], incoming.facts[0]
+    assigned = await change_category(client, in_id, category_id, 1)
+    assert assigned.status_code == 200
+    async with financial_engine.begin() as connection:
+        await archive_account(connection, outgoing)
+
+    views = {
+        fact: (await client.get(f"{TRANSACTIONS}/{fact}")).json()
+        for fact in (out_id, in_id)
+    }
+    for rejected in (
+        await confirm_transfer(
+            client, in_id, 1, counterpart=(out_id, 1), clear_categories=True
+        ),
+        await confirm_transfer(
+            client, in_id, 2, counterpart=(out_id, 2), clear_categories=True
+        ),
+        await confirm_transfer(client, in_id, 2, counterpart=(out_id, 1)),
+    ):
+        assert rejected.status_code == 409
+    confirmation_id = uuid4()
+    confirmed = await confirm_transfer(
+        client,
+        in_id,
+        2,
+        counterpart=(out_id, 1),
+        clear_categories=True,
+        request_id=confirmation_id,
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json() == {
+        "transfer_link_id": confirmed.json()["transfer_link_id"],
+        "status": "matched",
+        "outgoing": {"id": str(out_id), "revision": 2},
+        "incoming": {"id": str(in_id), "revision": 3},
+    }
+    for fact, revision in ((out_id, 2), (in_id, 3)):
+        assert (await client.get(f"{TRANSACTIONS}/{fact}")).json() == views[fact] | {
+            "kind": "transfer",
+            "category_id": None,
+            "category_origin": "none",
+            "categorization_rule_id": None,
+            "revision": revision,
+        }
+    async with financial_engine.connect() as connection:
+        rows = await connection.execute(
+            text(
+                "SELECT i.transaction_id,i.before_state->>'category_id' "
+                "FROM financial_actions a JOIN financial_action_transactions i ON i.action_id=a.id "
+                "WHERE a.request_id=:request_id"
+            ),
+            {"request_id": confirmation_id},
+        )
+        assert set(rows.all()) == {(out_id, None), (in_id, category_id)}
+        invariants = await connection.execute(
+            text(
+                "SELECT a.facts_version,h.revocation_action_id,b.revocation_action_id "
+                "FROM accounts a JOIN history_confirmations h ON h.account_id=a.id "
+                "JOIN balance_confirmations b ON b.account_id=a.id "
+                "WHERE h.id=:history AND b.id=:balance"
+            ),
+            {"history": history, "balance": balance},
+        )
+        assert invariants.one() == (1, None, None)
+        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 2
+
+
+async def test_transfer_confirmation_rejects_invalid_sides(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    other_owner = UUID((await other.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        original = await book(connection, ("-100.00", "100.00"), owner=owner)
+        other_account = await book(
+            connection, ("-100.00", "99.99", "100.00"), owner=owner
+        )
+        foreign = await book(connection, ("100.00",), owner=other_owner)
+        cancelled = await book(connection, ("100.00",), owner=owner)
+        refunds = await book(connection, ("20.00",), owner=owner)
+        await cancel(connection, cancelled)
+        out_id, same_account = original.facts
+        same_sign, wrong_amount, linked = other_account.facts
+        refund = refunds.facts[0]
+        await transfer(connection, other_account, None, linked)
+
+    for invisible in (uuid4(), foreign.facts[0], cancelled.facts[0]):
+        assert (await confirm_transfer(client, invisible)).status_code == 404
+        assert (
+            await confirm_transfer(client, out_id, counterpart=(invisible, 1))
+        ).status_code == 404
+    for candidate, revision in (
+        (out_id, 1),
+        (same_account, 1),
+        (same_sign, 1),
+        (wrong_amount, 1),
+        (linked, 2),
+    ):
+        assert (
+            await confirm_transfer(client, out_id, counterpart=(candidate, revision))
+        ).status_code == 409
+    async with financial_engine.begin() as connection:
+        await classify(
+            connection,
+            refunds,
+            refund,
+            kind="link_refund",
+            changes={"kind": "refund", "refund_of_transaction_id": out_id},
+        )
+    assert (await confirm_transfer(client, out_id)).status_code == 409
+    assert (await confirm_transfer(client, refund, 2)).status_code == 409
+    async with financial_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT count(*) FROM transfer_links")) == 1
+
+
+async def test_mixed_transfer_can_confirm_only_the_credit(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        mixed = await book(
+            connection, ("-1010.00", "1000.00"), owner=owner, transfer_row=True
+        )
+        exact_credit = await book(connection, ("1010.00",), owner=owner)
+    out_id, in_id = mixed.facts
+    assert (await confirm_transfer(client, out_id)).status_code == 409
+    assert (
+        await confirm_transfer(client, in_id, counterpart=(out_id, 1))
+    ).status_code == 409
+    assert (
+        await confirm_transfer(client, out_id, counterpart=(exact_credit.facts[0], 1))
+    ).status_code == 409
+    confirmed = await confirm_transfer(client, in_id)
+    assert confirmed.status_code == 200 and confirmed.json()["status"] == "unmatched"
+    debit = (await client.get(f"{TRANSACTIONS}/{out_id}")).json()
+    assert (debit["kind"], debit["amount"], debit["revision"]) == (
+        "unclassified",
+        "-1010.00",
+        1,
+    )
+
+
+async def test_concurrent_transfer_confirmations_share_one_side(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        outgoing = await book(connection, ("-100.00",), owner=owner)
+        incoming = await book(connection, ("100.00", "100.00"), owner=owner)
+    out_id = outgoing.facts[0]
+    first, second = incoming.facts
+    results = await asyncio.gather(
+        confirm_transfer(client, first, counterpart=(out_id, 1)),
+        confirm_transfer(client, second, counterpart=(out_id, 1)),
+    )
+    assert sorted(result.status_code for result in results) == [200, 409]
+    async with financial_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT count(*) FROM transfer_links")) == 1
+        assert (
+            await connection.scalar(
+                text("SELECT count(*) FROM transactions WHERE kind='transfer'")
+            )
+            == 2
+        )
+
+
+async def test_transfer_pair_rolls_back_on_deferred_audit_failure(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        outgoing = await book(connection, ("-100.00",), owner=owner)
+        incoming = await book(connection, ("100.00",), owner=owner)
+        out_id, in_id = outgoing.facts[0], incoming.facts[0]
+        before = [await snapshot(connection, fact) for fact in (out_id, in_id)]
+
+    write = TransactionRepository._record_change
+    flushed: list[UUID] = []
+
+    async def write_with_inconsistent_audit(
+        self: TransactionRepository,
+        fact: Transaction,
+        before_state: TransactionState,
+        *,
+        action_id: UUID,
+    ) -> TransactionState:
+        if fact.id == in_id:
+            before_state = before_state.model_copy(update={"revision": 99})
+        after = await write(self, fact, before_state, action_id=action_id)
+        flushed.append(fact.id)
+        return after
+
+    request_id = uuid4()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            TransactionRepository, "_record_change", write_with_inconsistent_audit
+        )
+        rejected = await confirm_transfer(
+            client, out_id, counterpart=(in_id, 1), request_id=request_id
+        )
+    assert rejected.status_code == 500
+    assert set(flushed) == {out_id, in_id}
+    async with financial_engine.connect() as connection:
+        assert [await snapshot(connection, fact) for fact in (out_id, in_id)] == before
+        assert await connection.scalar(text("SELECT count(*) FROM transfer_links")) == 0
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT count(*) FROM financial_actions WHERE request_id=:request_id"
+                ),
+                {"request_id": request_id},
+            )
+            == 0
+        )
+    retried = await confirm_transfer(
+        client, out_id, counterpart=(in_id, 1), request_id=request_id
+    )
+    assert retried.status_code == 200
 
 
 async def test_transaction_cursor_continues_ties_and_binds_scope(

@@ -16,6 +16,7 @@ from financeiq.modules.auth.dependencies import (
     CurrentWriteSession,
 )
 from financeiq.modules.transactions import service
+from financeiq.modules.transactions.contracts import TransferSide
 from financeiq.modules.transactions.repository import TransactionFilters
 from financeiq.modules.transactions.schemas import (
     TransactionCategoryRequest,
@@ -25,6 +26,8 @@ from financeiq.modules.transactions.schemas import (
     TransactionListResponse,
     TransactionQuery,
     TransactionResponse,
+    TransferConfirmationRequest,
+    TransferConfirmationResponse,
 )
 
 TRANSACTIONS_PREFIX = "/transactions"
@@ -162,3 +165,38 @@ async def patch_transaction_kind(
     except service.KindChangeConflict:
         raise HTTPException(status_code=409) from None
     return TransactionKindResponse.model_validate(result)
+
+
+@router.post(
+    "/{transaction_id}/confirm-transfer",
+    responses=_write_errors
+    | {409: {"model": ErrorResponse, "description": "Transfer confirmation conflict"}},
+    openapi_extra=json_request_body(TransferConfirmationRequest) | _write_headers,
+)
+async def post_transfer_confirmation(
+    transaction_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> TransferConfirmationResponse:
+    payload = await read_json_model(request, TransferConfirmationRequest)
+    counterpart = payload.counterpart
+    try:
+        result = await service.confirm_transfer(
+            session,
+            user_id=current.user_id,
+            primary=TransferSide(transaction_id, payload.expected_revision),
+            request_id=payload.request_id,
+            own_accounts=payload.own_accounts,
+            counterpart=None
+            if counterpart is None
+            else TransferSide(
+                counterpart.transaction_id, counterpart.expected_revision
+            ),
+            clear_categories=payload.clear_categories,
+        )
+    except service.TransferConfirmationNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.TransferConfirmationConflict:
+        raise HTTPException(status_code=409) from None
+    return TransferConfirmationResponse.model_validate(result)

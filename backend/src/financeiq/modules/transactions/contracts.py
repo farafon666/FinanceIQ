@@ -21,5 +21,11 @@ class NewImportedFact:
     kind: InitialImportKind
 
 
+@dataclass(frozen=True)
+class TransferSide:
+    id: UUID
+    revision: int
+
+
 class InvalidImportedFact(ValueError):
     """The proposed fact fails a financial or provenance check."""

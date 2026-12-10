@@ -165,6 +165,10 @@ async def book(
         {"id": mapping, "owner": owner, "attempt": attempt, "account": account},
     )
     incoming_account = None
+    rows: tuple[UUID, ...]
+    sides: tuple[str, ...]
+    mappings: tuple[UUID, ...]
+    accounts: tuple[UUID, ...]
     if transfer_row:
         assert len(amounts) == 2
         incoming_account, incoming_mapping = uuid4(), uuid4()

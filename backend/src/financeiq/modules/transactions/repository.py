@@ -15,7 +15,7 @@ from financeiq.modules.transactions.contracts import (
     BasicTransactionKind,
     NewImportedFact,
 )
-from financeiq.modules.transactions.models import Transaction
+from financeiq.modules.transactions.models import Transaction, TransferLink
 from financeiq.shared.financial_evidence import TransactionKind, TransactionState
 
 _original = aliased(Transaction, name="refund_original")
@@ -146,6 +146,37 @@ class TransactionRepository:
             fact.category_origin = "none"
             fact.categorization_rule_id = None
         return await self._record_change(fact, before, action_id=action_id)
+
+    async def write_transfer(
+        self,
+        *,
+        link_id: UUID,
+        outgoing: Transaction | None,
+        incoming: Transaction | None,
+        action_id: UUID,
+    ) -> dict[UUID, TransactionState]:
+        self._session.add(
+            TransferLink(
+                id=link_id,
+                user_id=self._user_id,
+                outgoing_transaction_id=outgoing.id if outgoing is not None else None,
+                incoming_transaction_id=incoming.id if incoming is not None else None,
+                confirmation_action_id=action_id,
+            )
+        )
+        states: dict[UUID, TransactionState] = {}
+        for fact in (outgoing, incoming):
+            if fact is None:
+                continue
+            before = TransactionState.model_validate(fact, from_attributes=True)
+            fact.kind = "transfer"
+            fact.category_id = None
+            fact.category_origin = "none"
+            fact.categorization_rule_id = None
+            states[fact.id] = await self._record_change(
+                fact, before, action_id=action_id
+            )
+        return states
 
     async def _record_change(
         self, fact: Transaction, before: TransactionState, *, action_id: UUID

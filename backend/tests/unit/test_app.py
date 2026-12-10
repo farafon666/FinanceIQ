@@ -92,6 +92,7 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/transactions/{transaction_id}",
                         "/api/v1/transactions/{transaction_id}/category",
                         "/api/v1/transactions/{transaction_id}/kind",
+                        "/api/v1/transactions/{transaction_id}/confirm-transfer",
                     },
                 )
                 operation = schema["paths"]["/api/v1/health"]["get"]
