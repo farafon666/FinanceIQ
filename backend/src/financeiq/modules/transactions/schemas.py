@@ -1,6 +1,7 @@
-"""Query and response contracts for the current transaction list and detail."""
+"""HTTP contracts for transaction reads and manual category changes."""
 
 from datetime import date
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
@@ -31,16 +32,30 @@ class TransactionQuery(BaseModel):
         return end_date
 
 
-class TransactionResponse(BaseModel):
+class TransactionCategoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    category_id: UUID | None
+    expected_revision: int = Field(strict=True, gt=0, le=2**63 - 1)
+    request_id: UUID
+
+
+class TransactionCategoryResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    category_id: UUID | None
+    category_origin: Literal["none", "manual", "rule", "inherited"]
+    categorization_rule_id: UUID | None
+    revision: int
+
+
+class TransactionResponse(TransactionCategoryResponse):
     account_id: UUID
     occurred_on: date
     amount: MoneyAmount
     description: str
     kind: TransactionKind
-    category_id: UUID | None
 
 
 class TransactionListResponse(BaseModel):

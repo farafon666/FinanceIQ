@@ -1,26 +1,64 @@
-"""Read the current owner's facts and record new ones during import."""
+"""Read, categorize and record financial facts for a verified owner."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from hashlib import sha256
 from uuid import UUID
 
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from financeiq.db.locks import lock_financial_owner
+from financeiq.db.errors import RetryableDatabaseError
+from financeiq.db.financial_actions import get_financial_action, insert_financial_action
+from financeiq.db.locks import lock_financial_owner, lock_financial_rows
 from financeiq.db.session import transaction
 from financeiq.modules.accounts.queries import active_rub_account_ids
+from financeiq.modules.categories.service import (
+    CategoryNotFound,
+    is_category_assignable,
+)
 from financeiq.modules.imports.queries import ImportInsert, get_import_inserts
 from financeiq.modules.transactions.contracts import (
     InvalidImportedFact,
     NewImportedFact,
 )
-from financeiq.modules.transactions.domain import validate_imported_facts
+from financeiq.modules.transactions.domain import (
+    manual_category_direction,
+    validate_imported_facts,
+)
 from financeiq.modules.transactions.repository import (
     TransactionFilters,
     TransactionPage,
     TransactionRepository,
     TransactionView,
 )
+from financeiq.shared.financial_evidence import (
+    ActionEvidence,
+    EvidencePlan,
+    TransactionState,
+    canonical_financial_json,
+)
+
+_PLAN_VERSION = 1
+_SCHEMA_VERSION = 1
+
+
+class CategoryChangeNotFound(Exception):
+    """The operation or category is absent from the owner's writable scope."""
+
+
+class CategoryChangeConflict(Exception):
+    """The request or current financial state conflicts with the change."""
+
+
+@dataclass(frozen=True)
+class TransactionCategoryChange:
+    id: UUID
+    category_id: UUID | None
+    category_origin: str
+    categorization_rule_id: UUID | None
+    revision: int
 
 
 async def create_imported_facts(
@@ -89,3 +127,112 @@ async def list_transactions(
         return await repository.list_transactions(
             filters=filters, after=after, limit=limit
         )
+
+
+async def set_transaction_category(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    transaction_id: UUID,
+    category_id: UUID | None,
+    expected_revision: int,
+    request_id: UUID,
+) -> TransactionCategoryChange:
+    parameters: dict[str, JsonValue] = {
+        "transaction_id": str(transaction_id),
+        "category_id": str(category_id) if category_id is not None else None,
+        "expected_revision": expected_revision,
+    }
+
+    async def change_once() -> TransactionState:
+        async with transaction(session):
+            await lock_financial_owner(session, user_id)
+            repository = TransactionRepository(session, user_id=user_id)
+            saved = await get_financial_action(
+                session, user_id=user_id, request_id=request_id
+            )
+            if saved is not None:
+                if saved.action_type != "set_category":
+                    raise CategoryChangeConflict
+                evidence = ActionEvidence.model_validate(saved.details)
+                if evidence.accepted_plan.parameters != parameters:
+                    raise CategoryChangeConflict
+                return await repository.get_action_state(saved.id, transaction_id)
+
+            fact = await repository.get_active_fact(transaction_id)
+            if fact is None:
+                raise CategoryChangeNotFound
+            try:
+                await lock_financial_rows(
+                    session,
+                    user_id,
+                    account_ids=(fact.account_id,),
+                    category_ids=() if category_id is None else (category_id,),
+                    transaction_ids=(transaction_id,),
+                )
+            except LookupError:
+                raise CategoryChangeNotFound from None
+
+            direction = manual_category_direction(
+                fact.kind,
+                amount=fact.amount,
+                linked_refund=fact.refund_of_transaction_id is not None,
+            )
+            if direction is None or fact.revision != expected_revision:
+                raise CategoryChangeConflict
+            if fact.category_origin == "manual" and fact.category_id == category_id:
+                return TransactionState.model_validate(fact, from_attributes=True)
+            if category_id is not None:
+                try:
+                    assignable = await is_category_assignable(
+                        session,
+                        user_id=user_id,
+                        category_id=category_id,
+                        kind=direction,
+                    )
+                except CategoryNotFound:
+                    raise CategoryChangeNotFound from None
+                if not assignable:
+                    raise CategoryChangeConflict
+
+            plan = EvidencePlan(
+                user_id=user_id,
+                action_type="set_category",
+                account_id=fact.account_id,
+                source_attempt_id=None,
+                consents=[],
+                parameters=parameters,
+            )
+            digest = sha256(
+                canonical_financial_json(
+                    plan.model_dump(mode="json")
+                    | {"plan_version": _PLAN_VERSION, "schema_version": _SCHEMA_VERSION}
+                )
+            ).digest()
+            action_id = await insert_financial_action(
+                session,
+                user_id=user_id,
+                request_id=request_id,
+                plan_version=_PLAN_VERSION,
+                schema_version=_SCHEMA_VERSION,
+                plan_digest=digest,
+                evidence=ActionEvidence(
+                    accepted_plan=plan,
+                    result={"transaction_ids": [str(transaction_id)]},
+                ),
+            )
+            return await repository.write_manual_category(
+                fact, category_id=category_id, action_id=action_id
+            )
+
+    try:
+        state = await change_once()
+    except RetryableDatabaseError:
+        state = await change_once()
+    return TransactionCategoryChange(
+        id=transaction_id,
+        category_id=state.category_id,
+        category_origin=state.category_origin,
+        categorization_rule_id=state.categorization_rule_id,
+        revision=state.revision,
+    )

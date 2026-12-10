@@ -18,12 +18,16 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    insert,
+    select,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from financeiq.db.base import Base
+from financeiq.shared.financial_evidence import ActionEvidence
 
 
 class FinancialAction(Base):
@@ -137,3 +141,46 @@ class FinancialActionTransaction(Base):
     transaction_id: Mapped[UUID] = mapped_column()
     before_state: Mapped[dict[str, object]] = mapped_column(JSONB)
     after_state: Mapped[dict[str, object]] = mapped_column(JSONB)
+
+
+async def get_financial_action(
+    session: AsyncSession, *, user_id: UUID, request_id: UUID
+) -> FinancialAction | None:
+    statement = select(FinancialAction).where(
+        FinancialAction.user_id == user_id,
+        FinancialAction.request_id == request_id,
+    )
+    return (await session.scalars(statement)).one_or_none()
+
+
+async def insert_financial_action(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    request_id: UUID,
+    plan_version: int,
+    schema_version: int,
+    plan_digest: bytes,
+    evidence: ActionEvidence,
+    reason_code: str | None = None,
+    reason: str | None = None,
+) -> UUID:
+    plan = evidence.accepted_plan
+    statement = (
+        insert(FinancialAction)
+        .values(
+            user_id=user_id,
+            request_id=request_id,
+            action_type=plan.action_type,
+            account_id=plan.account_id,
+            source_attempt_id=plan.source_attempt_id,
+            plan_version=plan_version,
+            schema_version=schema_version,
+            plan_digest=plan_digest,
+            reason_code=reason_code,
+            reason=reason,
+            details=evidence.model_dump(mode="json"),
+        )
+        .returning(FinancialAction.id)
+    )
+    return (await session.scalars(statement)).one()

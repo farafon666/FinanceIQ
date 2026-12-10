@@ -21,7 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
 
-from financeiq.db.financial_actions import FinancialAction
+from financeiq.db.financial_actions import (
+    FinancialAction,
+    get_financial_action,
+    insert_financial_action,
+)
 from financeiq.db.locks import lock_financial_owner
 from financeiq.modules.accounts.models import (
     Account,
@@ -126,11 +130,9 @@ class AccountRepository:
         return before_json, after_json
 
     async def get_action(self, request_id: UUID) -> FinancialAction | None:
-        statement = select(FinancialAction).where(
-            FinancialAction.user_id == self._user_id,
-            FinancialAction.request_id == request_id,
+        return await get_financial_action(
+            self._session, user_id=self._user_id, request_id=request_id
         )
-        return (await self._session.scalars(statement)).one_or_none()
 
     async def record_action(
         self,
@@ -143,23 +145,17 @@ class AccountRepository:
         reason_code: str | None = None,
         reason: str | None = None,
     ) -> UUID:
-        statement = (
-            insert(FinancialAction)
-            .values(
-                user_id=self._user_id,
-                request_id=request_id,
-                action_type=evidence.accepted_plan.action_type,
-                account_id=evidence.accepted_plan.account_id,
-                plan_version=plan_version,
-                schema_version=schema_version,
-                plan_digest=plan_digest,
-                reason_code=reason_code,
-                reason=reason,
-                details=evidence.model_dump(mode="json"),
-            )
-            .returning(FinancialAction.id)
+        return await insert_financial_action(
+            self._session,
+            user_id=self._user_id,
+            request_id=request_id,
+            plan_version=plan_version,
+            schema_version=schema_version,
+            plan_digest=plan_digest,
+            evidence=evidence,
+            reason_code=reason_code,
+            reason=reason,
         )
-        return (await self._session.scalars(statement)).one()
 
     def _balance_confirmations(
         self, account_id: UUID

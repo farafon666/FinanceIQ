@@ -1,24 +1,34 @@
-"""Protected read routes for the current owner's transactions."""
+"""Protected transaction routes for the current owner."""
 
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from financeiq.api.dependencies import DatabaseSession
 from financeiq.api.errors import ErrorResponse, ValidationErrorResponse
+from financeiq.api.json_body import json_request_body, read_json_model
+from financeiq.api.origin import SameOriginRoute
 from financeiq.api.pagination import ListCursor, cursor_scope, read_list_cursor
-from financeiq.modules.auth.dependencies import CurrentSession
+from financeiq.modules.auth.dependencies import (
+    CSRF_HEADER,
+    CurrentSession,
+    CurrentWriteSession,
+)
 from financeiq.modules.transactions import service
 from financeiq.modules.transactions.repository import TransactionFilters
 from financeiq.modules.transactions.schemas import (
+    TransactionCategoryRequest,
+    TransactionCategoryResponse,
     TransactionListResponse,
     TransactionQuery,
     TransactionResponse,
 )
 
 TRANSACTIONS_PREFIX = "/transactions"
-router = APIRouter(prefix=TRANSACTIONS_PREFIX, tags=["transactions"])
+router = APIRouter(
+    prefix=TRANSACTIONS_PREFIX, tags=["transactions"], route_class=SameOriginRoute
+)
 
 _read_errors: dict[int | str, dict[str, Any]] = {
     401: {"model": ErrorResponse, "description": "Authentication required"},
@@ -28,7 +38,7 @@ _read_errors: dict[int | str, dict[str, Any]] = {
     },
     500: {"model": ErrorResponse, "description": "Internal error"},
 }
-_not_found = {"model": ErrorResponse, "description": "Transaction not found"}
+_not_found = {"model": ErrorResponse, "description": "Resource not found"}
 
 
 @router.get("", responses=_read_errors)
@@ -77,3 +87,49 @@ async def read_transaction(
     if record is None:
         raise HTTPException(status_code=404)
     return TransactionResponse.model_validate(record)
+
+
+@router.patch(
+    "/{transaction_id}/category",
+    responses=_read_errors
+    | {
+        400: {"model": ErrorResponse, "description": "Invalid JSON"},
+        403: {"model": ErrorResponse, "description": "Origin or CSRF token rejected"},
+        404: _not_found,
+        409: {"model": ErrorResponse, "description": "Category change conflict"},
+        415: {"model": ErrorResponse, "description": "Unsupported media type"},
+    },
+    openapi_extra=json_request_body(TransactionCategoryRequest)
+    | {
+        "parameters": [
+            {
+                "name": name,
+                "in": "header",
+                "required": True,
+                "schema": {"type": "string"},
+            }
+            for name in ("Origin", CSRF_HEADER)
+        ]
+    },
+)
+async def patch_transaction_category(
+    transaction_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> TransactionCategoryResponse:
+    payload = await read_json_model(request, TransactionCategoryRequest)
+    try:
+        result = await service.set_transaction_category(
+            session,
+            user_id=current.user_id,
+            transaction_id=transaction_id,
+            category_id=payload.category_id,
+            expected_revision=payload.expected_revision,
+            request_id=payload.request_id,
+        )
+    except service.CategoryChangeNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.CategoryChangeConflict:
+        raise HTTPException(status_code=409) from None
+    return TransactionCategoryResponse.model_validate(result)

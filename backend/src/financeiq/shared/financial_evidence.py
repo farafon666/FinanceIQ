@@ -5,6 +5,7 @@ guards check their required subset against actual changes; this envelope is not
 authorization, nor proof that a person reviewed the source statement.
 """
 
+import json
 from typing import Literal
 from uuid import UUID
 
@@ -29,6 +30,16 @@ ActionType = Literal[
     "restore_account",
 ]
 TransactionKind = Literal["income", "expense", "transfer", "refund", "unclassified"]
+
+
+def canonical_financial_json(payload: dict[str, JsonValue]) -> bytes:
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def _without_float(value: JsonValue) -> JsonValue:

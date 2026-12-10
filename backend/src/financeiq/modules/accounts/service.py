@@ -1,6 +1,5 @@
 """Account commands and their transaction boundaries."""
 
-import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
@@ -26,7 +25,11 @@ from financeiq.modules.transactions.queries import (
     stream_active_facts,
     sum_active_fact_amount,
 )
-from financeiq.shared.financial_evidence import ActionEvidence, EvidencePlan
+from financeiq.shared.financial_evidence import (
+    ActionEvidence,
+    EvidencePlan,
+    canonical_financial_json,
+)
 from financeiq.shared.money import format_money
 
 _PLAN_VERSION = 1
@@ -167,18 +170,8 @@ def _lifecycle_digest(plan: EvidencePlan, before: datetime | None) -> bytes:
     return _plan_digest(payload)
 
 
-def _canonical_json(payload: dict[str, JsonValue]) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-
-
 def _plan_json(payload: dict[str, JsonValue]) -> bytes:
-    return _canonical_json(
+    return canonical_financial_json(
         payload | {"plan_version": _PLAN_VERSION, "schema_version": _SCHEMA_VERSION}
     )
 
@@ -516,7 +509,7 @@ async def _scan_history_facts(
     ):
         digest.update(separator)
         digest.update(
-            _canonical_json(
+            canonical_financial_json(
                 {
                     "transaction_id": str(fact.id),
                     "account_id": str(account_id),

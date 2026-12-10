@@ -240,6 +240,9 @@ async def test_committed_facts_preserve_provenance_audit_and_api_fields(
             "description": fact.description,
             "kind": fact.kind,
             "category_id": None,
+            "category_origin": "none",
+            "categorization_rule_id": None,
+            "revision": 1,
         }
         for fact in facts
     }

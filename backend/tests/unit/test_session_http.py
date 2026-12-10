@@ -21,6 +21,7 @@ ACCOUNT = f"{ACCOUNTS}/{UUID(int=3)}"
 BALANCE = f"{ACCOUNT}/balance-confirmations/2026-11-25"
 HISTORY = f"{ACCOUNT}/history-confirmations"
 TRANSACTIONS = "/api/v1/transactions"
+TRANSACTION_CATEGORY = f"{TRANSACTIONS}/{UUID(int=4)}/category"
 COOKIE = "__Host-financeiq-session"
 ORIGIN = "https://test"
 SESSION_TOKEN = encode_token(b"s" * 32)
@@ -966,4 +967,92 @@ def test_transaction_detail_rejects_invalid_id(
         {"location": "path", "path": ["transaction_id"], "code": "invalid_type"}
     ]
     assert response.headers["cache-control"] == "no-store"
+    assert "private-marker" not in response.text
+
+
+def test_openapi_describes_manual_category_write(client: TestClient) -> None:
+    schema = client.get("/api/v1/openapi.json").json()
+    write = schema["paths"][f"{TRANSACTIONS}/{{transaction_id}}/category"]["patch"]
+    assert set(write["responses"]) == {
+        "200",
+        "400",
+        "401",
+        "403",
+        "404",
+        "409",
+        "415",
+        "422",
+        "500",
+    }
+    assert {p["name"] for p in write["parameters"] if p["in"] == "header"} == {
+        "Origin",
+        "X-CSRF-Token",
+    }
+    scheme = next(iter(write["security"][0]))
+    assert schema["components"]["securitySchemes"][scheme]["name"] == COOKIE
+    models = schema["components"]["schemas"]
+    body = write["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+    assert set(models[body.rsplit("/", 1)[-1]]["required"]) == {
+        "category_id",
+        "expected_revision",
+        "request_id",
+    }
+    for model in ("TransactionResponse", "TransactionCategoryResponse"):
+        assert {"revision", "category_origin", "categorization_rule_id"} <= set(
+            models[model]["properties"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("headers_from_session", "origin", "status"),
+    [(True, "https://other.test", 403), (False, ORIGIN, 401), (True, ORIGIN, 403)],
+)
+def test_category_write_checks_access_before_body(
+    client: TestClient,
+    session_headers: dict[str, str],
+    headers_from_session: bool,
+    origin: str,
+    status: int,
+) -> None:
+    headers = session_headers if headers_from_session else {}
+    request = client.build_request(
+        "PATCH",
+        TRANSACTION_CATEGORY,
+        headers=headers | {"Origin": origin},
+        content=UnreadableBody(),
+    )
+    response = client.send(request)
+    assert response.status_code == status
+    assert response.json()["error"]["code"] == (
+        "authentication_required" if status == 401 else "forbidden"
+    )
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("payload", "field"),
+    [
+        ({"expected_revision": 1}, ["category_id"]),
+        ({"category_id": "private-marker"}, ["category_id"]),
+        ({"category_id": None, "expected_revision": 0}, ["expected_revision"]),
+        ({"category_id": None, "expected_revision": True}, ["expected_revision"]),
+        ({"category_id": None, "expected_revision": "1"}, ["expected_revision"]),
+        ({"category_id": None, "expected_revision": 1, "private-marker": 1}, []),
+    ],
+)
+def test_category_write_validates_payload(
+    client: TestClient,
+    session_headers: dict[str, str],
+    payload: dict[str, object],
+    field: list[str],
+) -> None:
+    response = client.patch(
+        TRANSACTION_CATEGORY,
+        headers=session_headers | {"X-CSRF-Token": encode_token(CSRF_SECRET)},
+        json={"request_id": str(UUID(int=5)), "expected_revision": 1} | payload,
+    )
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert error["fields"][0]["path"] == field
     assert "private-marker" not in response.text

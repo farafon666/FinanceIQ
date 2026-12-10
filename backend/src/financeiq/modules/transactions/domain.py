@@ -1,15 +1,29 @@
-"""Financial checks applied before inserting an imported fact."""
+"""Financial checks for imported facts and manual categorization."""
 
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from financeiq.modules.categories.domain import CategoryKind
 from financeiq.modules.transactions.contracts import (
     InvalidImportedFact,
     NewImportedFact,
 )
 from financeiq.shared.money import validate_stored_money
+
+
+def manual_category_direction(
+    kind: str, *, amount: Decimal, linked_refund: bool
+) -> CategoryKind | None:
+    if kind == "income":
+        return "income"
+    if kind == "expense":
+        return "expense"
+    if kind == "refund" and not linked_refund:
+        return "expense" if amount > 0 else "income"
+    return None
 
 
 def validate_imported_facts(

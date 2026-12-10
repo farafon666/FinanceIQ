@@ -41,6 +41,7 @@ from financeiq.modules.categories.schemas import (
     RulePrioritiesRequest,
 )
 from financeiq.modules.transactions.router import TRANSACTIONS_PREFIX
+from financeiq.modules.transactions.schemas import TransactionCategoryRequest
 
 
 class _FinanceIQAPI(FastAPI):
@@ -57,6 +58,7 @@ class _FinanceIQAPI(FastAPI):
             HistoryConfirmationRequest,
             CategoryCreateRequest,
             CategoryRenameRequest,
+            TransactionCategoryRequest,
             RuleCreateRequest,
             RulePatchRequest,
             RulePrioritiesRequest,

@@ -16,8 +16,9 @@ from financeiq.modules.transactions.models import Transaction
 from financeiq.shared.financial_evidence import TransactionKind, TransactionState
 
 _original = aliased(Transaction, name="refund_original")
+_inherits_category = Transaction.refund_of_transaction_id.is_not(None)
 _effective_category_id = case(
-    (Transaction.refund_of_transaction_id.is_not(None), _original.category_id),
+    (_inherits_category, _original.category_id),
     else_=Transaction.category_id,
 )
 
@@ -31,6 +32,9 @@ class TransactionView:
     description: str
     kind: str
     category_id: UUID | None
+    category_origin: str
+    categorization_rule_id: UUID | None
+    revision: int
 
 
 @dataclass(frozen=True)
@@ -89,9 +93,57 @@ class TransactionRepository:
         )
         await self._session.flush()
 
+    async def get_active_fact(self, transaction_id: UUID) -> Transaction | None:
+        statement = (
+            select(Transaction)
+            .where(
+                Transaction.id == transaction_id,
+                Transaction.user_id == self._user_id,
+                Transaction.cancelled_by_id.is_(None),
+            )
+            .execution_options(populate_existing=True)
+        )
+        return (await self._session.scalars(statement)).one_or_none()
+
+    async def get_action_state(
+        self, action_id: UUID, transaction_id: UUID
+    ) -> TransactionState:
+        statement = select(FinancialActionTransaction.after_state).where(
+            FinancialActionTransaction.user_id == self._user_id,
+            FinancialActionTransaction.action_id == action_id,
+            FinancialActionTransaction.transaction_id == transaction_id,
+        )
+        state = (await self._session.scalars(statement)).one()
+        return TransactionState.model_validate(state)
+
+    async def write_manual_category(
+        self, fact: Transaction, *, category_id: UUID | None, action_id: UUID
+    ) -> TransactionState:
+        before = TransactionState.model_validate(fact, from_attributes=True)
+        fact.category_id = category_id
+        fact.category_origin = "manual"
+        fact.categorization_rule_id = None
+        fact.last_action_id = action_id
+        await self._session.flush()
+        await self._session.refresh(fact, attribute_names=["revision"])
+        after = TransactionState.model_validate(fact, from_attributes=True)
+        self._session.add(
+            FinancialActionTransaction(
+                user_id=self._user_id,
+                action_id=action_id,
+                transaction_id=fact.id,
+                before_state=before.model_dump(mode="json"),
+                after_state=after.model_dump(mode="json"),
+            )
+        )
+        await self._session.flush()
+        return after
+
     def _active_transactions(
         self,
-    ) -> Select[tuple[UUID, UUID, date, Decimal, str, str, UUID | None]]:
+    ) -> Select[
+        tuple[UUID, UUID, date, Decimal, str, str, UUID | None, str, UUID | None, int]
+    ]:
         return (
             select(
                 Transaction.id,
@@ -101,6 +153,14 @@ class TransactionRepository:
                 Transaction.description,
                 Transaction.kind,
                 _effective_category_id,
+                case(
+                    (_inherits_category, "inherited"), else_=Transaction.category_origin
+                ),
+                case(
+                    (~_inherits_category, Transaction.categorization_rule_id),
+                    else_=None,
+                ),
+                Transaction.revision,
             )
             .outerjoin(
                 _original,

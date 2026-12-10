@@ -68,6 +68,18 @@ async def get_category(
         )
 
 
+async def is_category_assignable(
+    session: AsyncSession, *, user_id: UUID, category_id: UUID, kind: CategoryKind
+) -> bool:
+    """Check a category within the caller's locked financial transaction."""
+    category = await CategoryRepository(session, user_id=user_id).get_category(
+        category_id, for_update=True
+    )
+    if category is None:
+        raise CategoryNotFound
+    return category.archived_at is None and category.kind == kind
+
+
 def _validated_name(value: str) -> tuple[str, str]:
     try:
         return normalize_category_name(value)
