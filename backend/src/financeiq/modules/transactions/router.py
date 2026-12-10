@@ -26,6 +26,10 @@ from financeiq.modules.transactions.schemas import (
     TransactionListResponse,
     TransactionQuery,
     TransactionResponse,
+    TransferChangePreviewRequest,
+    TransferChangePreviewResponse,
+    TransferChangeRequest,
+    TransferChangeResponse,
     TransferConfirmationRequest,
     TransferConfirmationResponse,
 )
@@ -200,3 +204,73 @@ async def post_transfer_confirmation(
     except service.TransferConfirmationConflict:
         raise HTTPException(status_code=409) from None
     return TransferConfirmationResponse.model_validate(result)
+
+
+_transfer_change_errors = _write_errors | {
+    409: {"model": ErrorResponse, "description": "Transfer change conflict"}
+}
+_transfer_change_path = "/{transaction_id}/transfer-change"
+
+
+@router.post(
+    _transfer_change_path + "/preview",
+    responses=_transfer_change_errors,
+    openapi_extra=json_request_body(TransferChangePreviewRequest) | _write_headers,
+)
+async def post_transfer_change_preview(
+    transaction_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> TransferChangePreviewResponse:
+    payload = (await read_json_model(request, TransferChangePreviewRequest)).root
+    try:
+        result = await service.preview_transfer_change(
+            session,
+            user_id=current.user_id,
+            transaction_id=transaction_id,
+            counterpart_id=payload.counterpart_transaction_id
+            if payload.operation == "replace"
+            else None,
+        )
+    except service.TransferConfirmationNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.TransferConfirmationConflict:
+        raise HTTPException(status_code=409) from None
+    return TransferChangePreviewResponse.model_validate(result)
+
+
+@router.post(
+    _transfer_change_path,
+    responses=_transfer_change_errors,
+    openapi_extra=json_request_body(TransferChangeRequest) | _write_headers,
+)
+async def post_transfer_change(
+    transaction_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> TransferChangeResponse:
+    payload = (await read_json_model(request, TransferChangeRequest)).root
+    try:
+        result = await service.change_transfer(
+            session,
+            user_id=current.user_id,
+            transaction_id=transaction_id,
+            counterpart_id=payload.counterpart_transaction_id
+            if payload.operation == "replace"
+            else None,
+            request_id=payload.request_id,
+            preview_digest=payload.preview_digest,
+            own_accounts=payload.own_accounts
+            if payload.operation == "replace"
+            else False,
+            clear_categories=payload.clear_categories
+            if payload.operation == "replace"
+            else False,
+        )
+    except service.TransferConfirmationNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.TransferConfirmationConflict:
+        raise HTTPException(status_code=409) from None
+    return TransferChangeResponse.model_validate(result)

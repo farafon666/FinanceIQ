@@ -93,6 +93,8 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/transactions/{transaction_id}/category",
                         "/api/v1/transactions/{transaction_id}/kind",
                         "/api/v1/transactions/{transaction_id}/confirm-transfer",
+                        "/api/v1/transactions/{transaction_id}/transfer-change/preview",
+                        "/api/v1/transactions/{transaction_id}/transfer-change",
                     },
                 )
                 operation = schema["paths"]["/api/v1/health"]["get"]
@@ -103,6 +105,48 @@ class ApplicationTests(unittest.TestCase):
                 self.assertEqual(set(model["properties"]), {"status"})
                 self.assertEqual(model["properties"]["status"]["const"], "ok")
                 self.assertIn("status", model["required"])
+
+    def test_transfer_change_openapi_describes_protected_operations(self) -> None:
+        schema = create_app().openapi()
+        for suffix, replace_fields, unlink_fields in (
+            ("/preview", {"counterpart_transaction_id"}, set()),
+            (
+                "",
+                {
+                    "counterpart_transaction_id",
+                    "request_id",
+                    "preview_digest",
+                    "own_accounts",
+                },
+                {"request_id", "preview_digest"},
+            ),
+        ):
+            with self.subTest(suffix=suffix):
+                path = "/api/v1/transactions/{transaction_id}/transfer-change" + suffix
+                operation = schema["paths"][path]["post"]
+                headers = {
+                    parameter["name"]
+                    for parameter in operation["parameters"]
+                    if parameter["in"] == "header" and parameter["required"]
+                }
+                self.assertEqual(headers, {"Origin", "X-CSRF-Token"})
+                self.assertIn("404", operation["responses"])
+                self.assertIn("409", operation["responses"])
+                request = operation["requestBody"]["content"]["application/json"]
+                models = schema["components"]["schemas"]
+                model = models[request["schema"]["$ref"].rsplit("/", 1)[1]]
+                self.assertEqual(model["discriminator"]["propertyName"], "operation")
+                cases = {
+                    name: models[ref.rsplit("/", 1)[1]]
+                    for name, ref in model["discriminator"]["mapping"].items()
+                }
+                self.assertEqual(set(cases), {"replace", "unlink"})
+                self.assertEqual(
+                    set(cases["replace"]["required"]), {"operation"} | replace_fields
+                )
+                self.assertEqual(
+                    set(cases["unlink"]["required"]), {"operation"} | unlink_fields
+                )
 
     def test_categories_openapi_describes_protected_writes(self) -> None:
         schema = create_app().openapi()

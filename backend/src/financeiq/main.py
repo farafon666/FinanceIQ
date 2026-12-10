@@ -44,6 +44,8 @@ from financeiq.modules.transactions.router import TRANSACTIONS_PREFIX
 from financeiq.modules.transactions.schemas import (
     TransactionCategoryRequest,
     TransactionKindRequest,
+    TransferChangePreviewRequest,
+    TransferChangeRequest,
     TransferConfirmationRequest,
 )
 
@@ -64,6 +66,8 @@ class _FinanceIQAPI(FastAPI):
             CategoryRenameRequest,
             TransactionCategoryRequest,
             TransactionKindRequest,
+            TransferChangePreviewRequest,
+            TransferChangeRequest,
             TransferConfirmationRequest,
             RuleCreateRequest,
             RulePatchRequest,

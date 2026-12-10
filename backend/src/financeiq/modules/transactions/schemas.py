@@ -1,13 +1,27 @@
 """HTTP contracts for transaction reads and changes."""
 
 from datetime import date
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    RootModel,
+    ValidationInfo,
+    field_validator,
+)
 
 from financeiq.api.scalars import CalendarDate, MoneyAmount
-from financeiq.modules.transactions.contracts import BasicTransactionKind, TransferSide
+from financeiq.modules.transactions.contracts import (
+    BasicTransactionKind,
+    TransferChangeConsent,
+    TransferChangedSide,
+    TransferChangeItem,
+    TransferSide,
+)
 from financeiq.shared.financial_evidence import TransactionKind
 
 
@@ -82,25 +96,27 @@ class TransferCounterpartRequest(BaseModel):
     expected_revision: int = Field(strict=True, gt=0, le=2**63 - 1)
 
 
+def _require_own_accounts(value: object) -> Literal[True]:
+    if value is not True:
+        raise ValueError("Confirm that both accounts belong to you.")
+    return value
+
+
+OwnAccountsConsent = Annotated[Literal[True], BeforeValidator(_require_own_accounts)]
+
+
 class TransferConfirmationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     request_id: UUID
     expected_revision: int = Field(strict=True, gt=0, le=2**63 - 1)
-    own_accounts: Literal[True]
+    own_accounts: OwnAccountsConsent
     counterpart: TransferCounterpartRequest | None = None
     clear_categories: bool = Field(
         default=False,
         strict=True,
         description="Explicitly remove the assigned categories on the selected sides.",
     )
-
-    @field_validator("own_accounts", mode="before")
-    @classmethod
-    def require_consent(cls, value: object) -> Literal[True]:
-        if value is not True:
-            raise ValueError("Confirm that both accounts belong to you.")
-        return value
 
 
 class TransferConfirmationResponse(BaseModel):
@@ -110,6 +126,77 @@ class TransferConfirmationResponse(BaseModel):
     status: Literal["matched", "unmatched"]
     outgoing: TransferSide | None
     incoming: TransferSide | None
+
+
+class TransferReplacePreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    operation: Literal["replace"]
+    counterpart_transaction_id: UUID
+
+
+class TransferUnlinkPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    operation: Literal["unlink"]
+
+
+class TransferChangePreviewRequest(
+    RootModel[
+        Annotated[
+            TransferReplacePreview | TransferUnlinkPreview,
+            Field(discriminator="operation"),
+        ]
+    ]
+):
+    pass
+
+
+TransferPreviewDigest = Annotated[
+    str, Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+]
+
+
+class TransferReplaceRequest(TransferReplacePreview):
+    request_id: UUID
+    preview_digest: TransferPreviewDigest
+    own_accounts: OwnAccountsConsent
+    clear_categories: bool = Field(default=False, strict=True)
+
+
+class TransferUnlinkRequest(TransferUnlinkPreview):
+    request_id: UUID
+    preview_digest: TransferPreviewDigest
+
+
+class TransferChangeRequest(
+    RootModel[
+        Annotated[
+            TransferReplaceRequest | TransferUnlinkRequest,
+            Field(discriminator="operation"),
+        ]
+    ]
+):
+    pass
+
+
+class TransferChangePreviewResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    current_link: TransferConfirmationResponse
+    proposed_outgoing_id: UUID | None
+    proposed_incoming_id: UUID | None
+    affected: list[TransferChangeItem]
+    required_consents: list[TransferChangeConsent]
+    preview_digest: TransferPreviewDigest
+
+
+class TransferChangeResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    ended_transfer_link_id: UUID
+    new_link: TransferConfirmationResponse | None
+    affected: list[TransferChangedSide]
 
 
 class TransactionResponse(TransactionCategoryResponse):

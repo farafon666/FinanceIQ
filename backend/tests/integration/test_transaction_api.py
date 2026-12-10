@@ -122,6 +122,51 @@ async def confirm_transfer(
     )
 
 
+def transfer_change_url(transaction_id: UUID) -> str:
+    return f"{TRANSACTIONS}/{transaction_id}/transfer-change"
+
+
+async def preview_transfer_change(
+    client: httpx.AsyncClient, transaction_id: UUID, counterpart_id: UUID | None = None
+) -> httpx.Response:
+    payload = (
+        {"operation": "unlink"}
+        if counterpart_id is None
+        else {"operation": "replace", "counterpart_transaction_id": str(counterpart_id)}
+    )
+    return await client.post(
+        transfer_change_url(transaction_id) + "/preview",
+        headers=write_headers(client),
+        json=payload,
+    )
+
+
+def transfer_change_command(
+    preview: httpx.Response, counterpart_id: UUID | None = None
+) -> dict[str, object]:
+    assert preview.status_code == 200, preview.json()
+    payload: dict[str, object] = {
+        "operation": "unlink",
+        "request_id": str(uuid4()),
+        "preview_digest": preview.json()["preview_digest"],
+    }
+    if counterpart_id is not None:
+        payload.update(
+            operation="replace",
+            counterpart_transaction_id=str(counterpart_id),
+            own_accounts=True,
+        )
+    return payload
+
+
+async def change_transfer(
+    client: httpx.AsyncClient, transaction_id: UUID, payload: dict[str, object]
+) -> httpx.Response:
+    return await client.post(
+        transfer_change_url(transaction_id), headers=write_headers(client), json=payload
+    )
+
+
 @pytest_asyncio.fixture
 async def transaction_clients(
     runtime_postgres: TestPostgres,
@@ -1333,6 +1378,369 @@ async def test_transfer_pair_rolls_back_on_deferred_audit_failure(
         client, out_id, counterpart=(in_id, 1), request_id=request_id
     )
     assert retried.status_code == 200
+
+
+async def test_transfer_change_completes_replaces_and_releases_a_pair(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    category_id = await create_category(client, "income")
+    async with financial_engine.begin() as connection:
+        debit = await book(connection, ("-100.10", "-10.00"), owner=owner)
+        credit = await book(
+            connection, ("100.10", "100.10"), owner=owner, occurred_on="2026-10-02"
+        )
+        history = await confirmation(connection, debit)
+        balance = await confirmation(connection, debit, balance=True)
+    async with financial_engine.begin() as connection:
+        await archive_account(connection, debit)
+    outgoing, fee = debit.facts
+    first, replacement = credit.facts
+    immutable_fields = ("account_id", "amount", "occurred_on", "description")
+    original_values = {}
+    for identity in (outgoing, fee, first, replacement):
+        body = (await client.get(f"{TRANSACTIONS}/{identity}")).json()
+        original_values[identity] = {field: body[field] for field in immutable_fields}
+
+    confirmed = await confirm_transfer(client, outgoing)
+    assert confirmed.status_code == 200
+    preview = await preview_transfer_change(client, outgoing, first)
+    complete = transfer_change_command(preview, first)
+    assert preview.json()["current_link"] == confirmed.json()
+    assert preview.json()["required_consents"] == ["own_accounts"]
+    assert preview.json()["proposed_outgoing_id"] == str(outgoing)
+    assert preview.json()["proposed_incoming_id"] == str(first)
+    duplicate_preview = await preview_transfer_change(client, outgoing, first)
+    assert duplicate_preview.json() == preview.json()
+    completed = await change_transfer(client, outgoing, complete)
+    assert completed.status_code == 200
+    assert (
+        completed.json()["ended_transfer_link_id"]
+        == confirmed.json()["transfer_link_id"]
+    )
+    assert completed.json()["new_link"]["status"] == "matched"
+
+    categorized = await change_category(client, replacement, category_id, 1)
+    assert categorized.status_code == 200
+    preview = await preview_transfer_change(client, outgoing, replacement)
+    replace = transfer_change_command(preview, replacement)
+    changes = {item["id"]: item for item in preview.json()["affected"]}
+    assert changes[str(first)]["after_kind"] == "unclassified"
+    assert changes[str(replacement)]["before_category_id"] == category_id
+    assert changes[str(replacement)]["after_category_id"] is None
+    assert changes[str(replacement)]["amount"] == "100.10"
+    assert preview.json()["required_consents"] == ["own_accounts", "clear_categories"]
+    assert (await change_transfer(client, outgoing, replace)).status_code == 409
+    replace["clear_categories"] = True
+    replaced = await change_transfer(client, outgoing, replace)
+    assert replaced.status_code == 200
+    assert replaced.json()["new_link"]["outgoing"] == {
+        "id": str(outgoing),
+        "revision": 4,
+    }
+    assert replaced.json()["new_link"]["incoming"] == {
+        "id": str(replacement),
+        "revision": 3,
+    }
+    assert {item["id"]: item["kind"] for item in replaced.json()["affected"]} == {
+        str(outgoing): "transfer",
+        str(first): "unclassified",
+        str(replacement): "transfer",
+    }
+
+    preview = await preview_transfer_change(client, replacement)
+    unlink = transfer_change_command(preview)
+    assert preview.json()["required_consents"] == []
+    unlinked = await change_transfer(client, replacement, unlink)
+    assert unlinked.status_code == 200
+    assert (
+        unlinked.json()["ended_transfer_link_id"]
+        == replaced.json()["new_link"]["transfer_link_id"]
+    )
+    assert unlinked.json()["new_link"] is None
+    assert {item["kind"] for item in unlinked.json()["affected"]} == {"unclassified"}
+    for identity, original in original_values.items():
+        body = (await client.get(f"{TRANSACTIONS}/{identity}")).json()
+        assert {field: body[field] for field in immutable_fields} == original
+    assert (await change_transfer(client, outgoing, replace)).json() == replaced.json()
+    assert (
+        await change_transfer(client, outgoing, replace | {"clear_categories": False})
+    ).status_code == 409
+    fee_view = (await client.get(f"{TRANSACTIONS}/{fee}")).json()
+    assert (fee_view["kind"], fee_view["amount"], fee_view["revision"]) == (
+        "expense",
+        "-10.00",
+        1,
+    )
+
+    async with financial_engine.begin() as connection:
+        links = (
+            await connection.execute(
+                text("SELECT id,ended_by_action_id FROM transfer_links")
+            )
+        ).all()
+        assert len(links) == 3 and all(link.ended_by_action_id for link in links)
+        audit = (
+            await connection.execute(
+                text(
+                    "SELECT a.action_type, i.transaction_id, i.before_state->>'kind', "
+                    "i.after_state->>'kind', i.after_state->>'revision' "
+                    "FROM financial_actions a JOIN financial_action_transactions i "
+                    "ON i.action_id=a.id WHERE a.request_id=:request_id"
+                ),
+                {"request_id": UUID(str(replace["request_id"]))},
+            )
+        ).all()
+        assert set(audit) == {
+            ("replace_transfer", outgoing, "transfer", "transfer", "4"),
+            ("replace_transfer", first, "transfer", "unclassified", "3"),
+            ("replace_transfer", replacement, "income", "transfer", "3"),
+        }
+        evidence = await connection.scalar(
+            text("SELECT details FROM financial_actions WHERE request_id=:request_id"),
+            {"request_id": UUID(str(replace["request_id"]))},
+        )
+        assert (
+            evidence["accepted_plan"]["parameters"]["request"]["preview_digest"]
+            == replace["preview_digest"]
+        )
+        invariants = await connection.execute(
+            text(
+                "SELECT a.facts_version,h.revocation_action_id,b.revocation_action_id "
+                "FROM accounts a JOIN history_confirmations h ON h.account_id=a.id "
+                "JOIN balance_confirmations b ON b.account_id=a.id "
+                "WHERE h.id=:history AND b.id=:balance"
+            ),
+            {"history": history, "balance": balance},
+        )
+        assert invariants.one() == (2, None, None)
+        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 4
+        await cancel(connection, credit)
+    assert (
+        await change_transfer(client, replacement, unlink)
+    ).json() == unlinked.json()
+
+
+async def test_transfer_change_unlinks_single_side_before_pairing(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        debit = await book(connection, ("-100.00",), owner=owner)
+        credit = await book(connection, ("100.00",), owner=owner)
+    outgoing, incoming = debit.facts[0], credit.facts[0]
+    for identity in (outgoing, incoming):
+        assert (await confirm_transfer(client, identity)).status_code == 200
+    assert (
+        await preview_transfer_change(client, outgoing, incoming)
+    ).status_code == 409
+    preview = await preview_transfer_change(client, incoming)
+    unlinked = await change_transfer(client, incoming, transfer_change_command(preview))
+    assert unlinked.status_code == 200
+    assert unlinked.json()["affected"] == [
+        {"id": str(incoming), "kind": "unclassified", "revision": 3}
+    ]
+    assert (await preview_transfer_change(client, incoming)).status_code == 409
+    preview = await preview_transfer_change(client, outgoing, incoming)
+    paired = await change_transfer(
+        client, outgoing, transfer_change_command(preview, incoming)
+    )
+    assert paired.status_code == 200
+    assert paired.json()["new_link"]["incoming"]["revision"] == 4
+
+
+async def test_transfer_change_pairs_partial_return_without_changing_original(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        debit = await book(connection, ("-100.00",), owner=owner)
+        credit = await book(connection, ("100.00",), owner=owner)
+        reverse_debit = await book(
+            connection, ("-40.00",), owner=owner, account=credit.account
+        )
+        reverse_credit = await book(
+            connection, ("40.00",), owner=owner, account=debit.account
+        )
+    outgoing, incoming = debit.facts[0], credit.facts[0]
+    original = await confirm_transfer(client, outgoing, counterpart=(incoming, 1))
+    assert original.status_code == 200
+    anchor, counterpart = reverse_credit.facts[0], reverse_debit.facts[0]
+    assert (await confirm_transfer(client, anchor)).status_code == 200
+    preview = await preview_transfer_change(client, anchor, counterpart)
+    paired = await change_transfer(
+        client, anchor, transfer_change_command(preview, counterpart)
+    )
+    assert paired.status_code == 200
+    assert paired.json()["new_link"]["incoming"]["id"] == str(anchor)
+    assert paired.json()["new_link"]["outgoing"]["id"] == str(counterpart)
+    original_preview = await preview_transfer_change(client, outgoing)
+    assert original_preview.json()["current_link"] == original.json()
+
+
+async def test_transfer_change_rejects_bad_candidates_and_requires_access(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    other_owner = UUID((await other.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        credit = await book(connection, ("100.00", "-100.00"), owner=owner)
+        candidates = await book(
+            connection, ("-99.99", "100.00", "-100.00"), owner=owner
+        )
+        mixed = await book(
+            connection, ("-100.00", "90.00"), owner=owner, transfer_row=True
+        )
+        foreign = await book(connection, ("-100.00",), owner=other_owner)
+        cancelled = await book(connection, ("-100.00",), owner=owner)
+        await cancel(connection, cancelled)
+        refund = await book(connection, ("10.00",), owner=owner)
+        await classify(
+            connection,
+            refund,
+            refund.facts[0],
+            kind="link_refund",
+            changes={"kind": "refund", "refund_of_transaction_id": candidates.facts[2]},
+        )
+    anchor, same_account = credit.facts
+    assert (await confirm_transfer(client, anchor)).status_code == 200
+    hidden = (await preview_transfer_change(client, anchor, uuid4())).json()
+    for candidate in (foreign.facts[0], cancelled.facts[0], uuid4()):
+        preview = await preview_transfer_change(client, anchor, candidate)
+        assert preview.status_code == 404 and preview.json() == hidden
+        denied = await change_transfer(
+            client,
+            anchor,
+            {
+                "operation": "replace",
+                "counterpart_transaction_id": str(candidate),
+                "own_accounts": True,
+                "request_id": str(uuid4()),
+                "preview_digest": "0" * 64,
+            },
+        )
+        assert denied.status_code == 404 and denied.json() == hidden
+    assert (await preview_transfer_change(other, anchor)).status_code == 404
+    for candidate in (
+        anchor,
+        same_account,
+        *candidates.facts,
+        mixed.facts[0],
+        refund.facts[0],
+    ):
+        assert (
+            await preview_transfer_change(client, anchor, candidate)
+        ).status_code == 409
+    for suffix in ("", "/preview"):
+        url = transfer_change_url(anchor) + suffix
+        for headers in ({}, {"Origin": ORIGIN}):
+            denied = await client.post(url, headers=headers, content=b"{")
+            assert denied.status_code == 403
+            assert denied.headers["cache-control"] == "no-store"
+        invalid = await client.post(
+            url,
+            headers=write_headers(client),
+            json={"operation": "unlink", "counterpart_transaction_id": str(anchor)},
+        )
+        assert invalid.status_code == 422
+
+
+async def test_transfer_change_rejects_stale_preview_and_serializes_with_unlink(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        debit = await book(connection, ("-100.00",), owner=owner)
+        credit = await book(connection, ("100.00", "100.00"), owner=owner)
+    outgoing = debit.facts[0]
+    first, replacement = credit.facts
+    assert (
+        await confirm_transfer(client, outgoing, counterpart=(first, 1))
+    ).status_code == 200
+    preview = await preview_transfer_change(client, outgoing, replacement)
+    stale = transfer_change_command(preview, replacement)
+    assert (
+        await change_kind(client, replacement, "unclassified", 1)
+    ).status_code == 200
+    assert (await change_transfer(client, outgoing, stale)).status_code == 409
+
+    preview = await preview_transfer_change(client, outgoing, replacement)
+    replace = transfer_change_command(preview, replacement)
+    unlink = transfer_change_command(await preview_transfer_change(client, outgoing))
+    outcomes = await asyncio.gather(
+        change_transfer(client, outgoing, replace),
+        change_transfer(client, outgoing, unlink),
+    )
+    assert sorted(response.status_code for response in outcomes) == [200, 409]
+    async with financial_engine.connect() as connection:
+        assert await connection.scalar(
+            text("SELECT count(*) FROM transfer_links WHERE ended_by_action_id IS NULL")
+        ) == int(outcomes[0].status_code == 200)
+
+
+async def test_replacing_transfer_rolls_back_both_link_versions_on_audit_failure(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        debit = await book(connection, ("-100.00",), owner=owner)
+        credit = await book(connection, ("100.00", "100.00"), owner=owner)
+    outgoing = debit.facts[0]
+    first, replacement = credit.facts
+    assert (
+        await confirm_transfer(client, outgoing, counterpart=(first, 1))
+    ).status_code == 200
+    preview = await preview_transfer_change(client, outgoing, replacement)
+    replace = transfer_change_command(preview, replacement)
+    async with financial_engine.connect() as connection:
+        before = [
+            await snapshot(connection, identity)
+            for identity in (outgoing, first, replacement)
+        ]
+    record_change = TransactionRepository._record_change
+    flushed: list[UUID] = []
+
+    async def record_bad_audit(
+        self: TransactionRepository,
+        fact: Transaction,
+        before_state: TransactionState,
+        *,
+        action_id: UUID,
+    ) -> TransactionState:
+        if fact.id == first:
+            before_state = before_state.model_copy(update={"revision": 99})
+        state = await record_change(self, fact, before_state, action_id=action_id)
+        flushed.append(fact.id)
+        return state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TransactionRepository, "_record_change", record_bad_audit)
+        assert (await change_transfer(client, outgoing, replace)).status_code == 500
+    assert set(flushed) == {outgoing, first, replacement}
+    async with financial_engine.connect() as connection:
+        after = [
+            await snapshot(connection, identity)
+            for identity in (outgoing, first, replacement)
+        ]
+        assert after == before
+        links = await connection.scalars(
+            text("SELECT ended_by_action_id FROM transfer_links")
+        )
+        assert links.all() == [None]
+    assert (await change_transfer(client, outgoing, replace)).status_code == 200
 
 
 async def test_transaction_cursor_continues_ties_and_binds_scope(

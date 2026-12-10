@@ -282,6 +282,8 @@
 | `PATCH /api/v1/transactions/{transaction_id}/category` | `200` с `id`, `category_id`, `category_origin`, `categorization_rule_id` и `revision`. |
 | `PATCH /api/v1/transactions/{transaction_id}/kind` | `200` с `id`, `kind`, `category_id`, `category_origin`, `categorization_rule_id` и `revision`. |
 | `POST /api/v1/transactions/{transaction_id}/confirm-transfer` | `200` с `transfer_link_id`, `status`, `outgoing` и `incoming`. |
+| `POST /api/v1/transactions/{transaction_id}/transfer-change/preview` | `200` с текущей связью и последствиями изменения. |
+| `POST /api/v1/transactions/{transaction_id}/transfer-change` | `200` с завершённой связью, новой парой при замене и итогами по операциям. |
 
 Объект операции содержит `id`, `account_id`, `occurred_on`, `amount`, `description`, `kind`, `category_id`, `category_origin`, `categorization_rule_id` и `revision`. `occurred_on` передаётся в формате `YYYY-MM-DD` без сдвига часового пояса. `amount` — подписанная точная строка в RUB с двумя знаками после точки, например `"-125.00"`. `description` — сохранённый комментарий. `category_id` — UUID эффективной категории или `null`.
 
@@ -326,3 +328,18 @@
 Ответ содержит `status: "matched"` для полной пары или `status: "unmatched"` для одной стороны. Поля `outgoing` и `incoming` содержат `id` и новую `revision` соответствующей операции либо `null` для недостающей стороны. Команда сохраняет связь, экономический тип `transfer` и аудит в одной транзакции. Денежные реквизиты исходных операций сохраняются и число операций остаётся прежним. Несопоставленный перевод блокирует базовый прогноз по D-04.
 
 При новой команде чужая, отсутствующая или отменённая сторона даёт одинаковый `404 not_found`. Несовместимая пара, устаревшая ревизия любой стороны, отсутствие подтверждения снятия назначенной категории, уже подтверждённый перевод, возврат, оригинал действующего возврата или смешанное списание дают `409 conflict`. Точный повтор сохранённой команды с тем же `request_id` возвращает исходную связь и ревизии, в том числе после отмены операции. Повторное использование UUID сохранённой команды с другими параметрами даёт `409 conflict`. [Правила D-04](DECISIONS.md#d-04-внутренние-переводы-недостающая-сторона-и-комиссия)
+
+### 8.4. Дополнение, замена и снятие связи перевода
+
+Оба маршрута принимают `application/json` и проверяют `Origin`, сессию и `X-CSRF-Token` до чтения тела.
+
+| Маршрут | Запрос | Результат |
+|---|---|---|
+| `POST /api/v1/transactions/{transaction_id}/transfer-change/preview` | `operation: "replace"` и UUID `counterpart_transaction_id` либо `operation: "unlink"`. | `200` с `current_link` в формате §8.3, `proposed_outgoing_id`, `proposed_incoming_id`, `affected`, `required_consents` и `preview_digest`. |
+| `POST /api/v1/transactions/{transaction_id}/transfer-change` | Тот же выбор, UUID `request_id` и `preview_digest` из preview. Для `replace` обязательны логическое `own_accounts: true` и, если preview требует снять категорию, `clear_categories: true`. По умолчанию `clear_categories` равен `false`. | `200` с `ended_transfer_link_id`, `new_link` в формате §8.3 либо `null`, и `affected` с итоговыми `id`, `kind` и `revision`. |
+
+В preview `affected` содержит `id`, `revision`, `account_id`, `occurred_on`, точную строку `amount`, `before_kind`, `after_kind`, `before_category_id` и `after_category_id`. При снятии обе предлагаемые стороны равны `null`. Preview читается из согласованного снимка БД и не сохраняется. `preview_digest` содержит 64 строчных шестнадцатеричных символа и связывает решение с текущей связью и состоянием всех затронутых операций.
+
+При `replace` операция из пути остаётся в переводе. При дополнении она получает недостающую сторону, при замене исключённая сторона становится `unclassified`. Обе операции новой пары проходят проверки D-04. Чтобы объединить два подтверждённых одиночных перевода, сначала нужно снять одну из связей. При `unlink` все прежние стороны становятся `unclassified` в одной транзакции. Изменение повышает ревизии, сохраняет историю связей и оставляет денежные реквизиты, опоры и подтверждения полноты прежними.
+
+Чужая, отсутствующая или отменённая операция даёт одинаковый `404 not_found`. Отсутствие действующей связи у операции из пути, несовместимая или занятая сторона, устаревший preview и отсутствие требуемого подтверждения снятия категории дают `409 conflict`. Некорректная форма запроса, включая отсутствие явного `own_accounts: true` при `replace`, даёт `422 validation_error`. Точный повтор сохранённой команды с тем же `request_id` возвращает исходный результат из аудита даже после дальнейшего изменения или отмены операции. Повторное использование UUID сохранённой команды с другими параметрами даёт `409 conflict`.

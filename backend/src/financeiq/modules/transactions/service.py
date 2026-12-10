@@ -28,6 +28,9 @@ from financeiq.modules.transactions.contracts import (
     BasicTransactionKind,
     InvalidImportedFact,
     NewImportedFact,
+    TransferChangeConsent,
+    TransferChangedSide,
+    TransferChangeItem,
     TransferSide,
 )
 from financeiq.modules.transactions.domain import (
@@ -35,7 +38,7 @@ from financeiq.modules.transactions.domain import (
     matches_kind_sign,
     validate_imported_facts,
 )
-from financeiq.modules.transactions.models import Transaction
+from financeiq.modules.transactions.models import Transaction, TransferLink
 from financeiq.modules.transactions.repository import (
     TransactionFilters,
     TransactionPage,
@@ -72,11 +75,11 @@ class KindChangeConflict(Exception):
 
 
 class TransferConfirmationNotFound(Exception):
-    """A selected operation is absent from the owner's writable scope."""
+    """A selected operation is absent from the owner's active scope."""
 
 
 class TransferConfirmationConflict(Exception):
-    """The request or current financial state conflicts with confirmation."""
+    """The request or current state conflicts with the transfer decision."""
 
 
 @dataclass(frozen=True)
@@ -117,20 +120,70 @@ class _ConfirmedTransferLink(BaseModel):
             if side is not None
         )
 
-    def confirmation(
-        self, states: dict[UUID, TransactionState]
-    ) -> TransferConfirmation:
+    def confirmation(self, revisions: dict[UUID, int]) -> TransferConfirmation:
         outgoing = self.outgoing_transaction_id
         incoming = self.incoming_transaction_id
         return TransferConfirmation(
             transfer_link_id=self.id,
-            outgoing=TransferSide(outgoing, states[outgoing].revision)
+            outgoing=TransferSide(outgoing, revisions[outgoing])
             if outgoing is not None
             else None,
-            incoming=TransferSide(incoming, states[incoming].revision)
+            incoming=TransferSide(incoming, revisions[incoming])
             if incoming is not None
             else None,
         )
+
+
+@dataclass(frozen=True)
+class TransferChangePreview:
+    current_link: TransferConfirmation
+    proposed_outgoing_id: UUID | None
+    proposed_incoming_id: UUID | None
+    affected: list[TransferChangeItem]
+    required_consents: list[TransferChangeConsent]
+    preview_digest: str
+
+
+@dataclass(frozen=True)
+class TransferChangeResult:
+    ended_transfer_link_id: UUID
+    new_link: TransferConfirmation | None
+    affected: list[TransferChangedSide]
+
+
+class _TransferChangeEffects(BaseModel):
+    ended_link: _ConfirmedTransferLink
+    proposed_outgoing_id: UUID | None
+    proposed_incoming_id: UUID | None
+    affected: list[TransferChangeItem]
+
+
+class _TransferChangeEvidence(BaseModel):
+    ended_transfer_link_id: UUID
+    transfer_links: list[_ConfirmedTransferLink]
+
+    def result(self, states: dict[UUID, TransactionState]) -> TransferChangeResult:
+        return TransferChangeResult(
+            ended_transfer_link_id=self.ended_transfer_link_id,
+            new_link=self.transfer_links[0].confirmation(
+                {identity: state.revision for identity, state in states.items()}
+            )
+            if self.transfer_links
+            else None,
+            affected=[
+                TransferChangedSide(identity, state.revision, state.kind)
+                for identity, state in states.items()
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class _TransferChangePlan:
+    link: TransferLink
+    facts: dict[UUID, Transaction]
+    effects: _TransferChangeEffects
+    consents: list[TransferChangeConsent]
+    digest: str
 
 
 async def create_imported_facts(
@@ -423,7 +476,9 @@ async def confirm_transfer(
                 saved_link = _ConfirmedTransferLink.model_validate(links[0])
                 return saved_link.confirmation(
                     {
-                        side: await repository.get_action_state(saved.id, side)
+                        side: (
+                            await repository.get_action_state(saved.id, side)
+                        ).revision
                         for side in saved_link.transaction_ids
                     }
                 )
@@ -443,23 +498,14 @@ async def confirm_transfer(
 
             first = facts[0]
             second = facts[1] if counterpart is not None else None
-            if second is not None and (
-                first.account_id == second.account_id or first.amount != -second.amount
-            ):
-                raise TransferConfirmationConflict
+            if second is not None:
+                _validate_transfer_pair(first, second)
             for fact, selection in zip(facts, selections, strict=True):
-                if (
-                    fact.revision != selection.revision
-                    or fact.kind in ("transfer", "refund")
-                    or (fact.category_id is not None and not clear_categories)
-                    or await repository.has_active_refunds(fact.id)
-                    or await is_mixed_transfer_debit(
-                        session,
-                        user_id=user_id,
-                        source_movement_id=fact.source_movement_id,
-                    )
+                if fact.revision != selection.revision or (
+                    fact.category_id is not None and not clear_categories
                 ):
                     raise TransferConfirmationConflict
+                await _validate_available_transfer_side(session, repository, fact)
 
             outgoing, incoming = (
                 (first, second) if first.amount < 0 else (second, first)
@@ -488,12 +534,255 @@ async def confirm_transfer(
                 incoming=incoming,
                 action_id=action_id,
             )
-            return link.confirmation(states)
+            return link.confirmation(
+                {identity: state.revision for identity, state in states.items()}
+            )
 
     try:
         return await confirm_once()
     except RetryableDatabaseError:
         return await confirm_once()
+
+
+def _validate_transfer_pair(first: Transaction, second: Transaction) -> None:
+    if first.account_id == second.account_id or first.amount != -second.amount:
+        raise TransferConfirmationConflict
+
+
+async def _validate_available_transfer_side(
+    session: AsyncSession, repository: TransactionRepository, fact: Transaction
+) -> None:
+    if (
+        fact.kind in ("transfer", "refund")
+        or await repository.has_active_refunds(fact.id)
+        or await is_mixed_transfer_debit(
+            session, user_id=fact.user_id, source_movement_id=fact.source_movement_id
+        )
+    ):
+        raise TransferConfirmationConflict
+
+
+async def preview_transfer_change(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    transaction_id: UUID,
+    counterpart_id: UUID | None,
+) -> TransferChangePreview:
+    async with transaction(session, read_only_snapshot=True):
+        repository = TransactionRepository(session, user_id=user_id)
+        plan = await _prepare_transfer_change(
+            session, repository, transaction_id, counterpart_id
+        )
+        effects = plan.effects
+        return TransferChangePreview(
+            current_link=effects.ended_link.confirmation(
+                {item.id: item.revision for item in effects.affected}
+            ),
+            proposed_outgoing_id=effects.proposed_outgoing_id,
+            proposed_incoming_id=effects.proposed_incoming_id,
+            affected=effects.affected,
+            required_consents=plan.consents,
+            preview_digest=plan.digest,
+        )
+
+
+async def change_transfer(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    transaction_id: UUID,
+    counterpart_id: UUID | None,
+    request_id: UUID,
+    preview_digest: str,
+    own_accounts: bool = False,
+    clear_categories: bool = False,
+) -> TransferChangeResult:
+    action_type: ActionType = (
+        "unlink_transfer" if counterpart_id is None else "replace_transfer"
+    )
+    request: dict[str, JsonValue] = {
+        "transaction_id": str(transaction_id),
+        "counterpart_transaction_id": None
+        if counterpart_id is None
+        else str(counterpart_id),
+        "preview_digest": preview_digest,
+        "own_accounts": own_accounts,
+        "clear_categories": clear_categories,
+    }
+
+    async def change_once() -> TransferChangeResult:
+        async with transaction(session):
+            await lock_financial_owner(session, user_id)
+            repository = TransactionRepository(session, user_id=user_id)
+            saved = await get_financial_action(
+                session, user_id=user_id, request_id=request_id
+            )
+            if saved is not None:
+                if saved.action_type != action_type:
+                    raise TransferConfirmationConflict
+                evidence = ActionEvidence.model_validate(saved.details)
+                parameters = evidence.accepted_plan.parameters
+                if parameters.get("request") != request:
+                    raise TransferConfirmationConflict
+                change = _TransferChangeEvidence.model_validate(parameters)
+                return change.result(await repository.get_action_states(saved.id))
+
+            plan = await _prepare_transfer_change(
+                session, repository, transaction_id, counterpart_id
+            )
+            await lock_financial_rows(
+                session,
+                user_id,
+                account_ids={fact.account_id for fact in plan.facts.values()},
+                transaction_ids=plan.facts.keys(),
+                transfer_link_ids=(plan.link.id,),
+            )
+            if (
+                plan.digest != preview_digest
+                or ("own_accounts" in plan.consents and not own_accounts)
+                or ("clear_categories" in plan.consents and not clear_categories)
+            ):
+                raise TransferConfirmationConflict
+
+            effects = plan.effects
+            new_link = (
+                _ConfirmedTransferLink(
+                    id=uuid4(),
+                    outgoing_transaction_id=effects.proposed_outgoing_id,
+                    incoming_transaction_id=effects.proposed_incoming_id,
+                )
+                if counterpart_id is not None
+                else None
+            )
+            change = _TransferChangeEvidence(
+                ended_transfer_link_id=plan.link.id,
+                transfer_links=[new_link] if new_link is not None else [],
+            )
+            action_id = await _insert_transaction_action(
+                session,
+                user_id=user_id,
+                transaction_ids=tuple(plan.facts),
+                request_id=request_id,
+                action_type=action_type,
+                account_id=plan.facts[transaction_id].account_id,
+                parameters=change.model_dump(mode="json")
+                | {"request": request, "effects": effects.model_dump(mode="json")},
+                consents=plan.consents,
+            )
+            await repository.end_transfer(plan.link, action_id=action_id)
+            states: dict[UUID, TransactionState] = {}
+            if new_link is not None:
+                outgoing, incoming = (
+                    plan.facts[identity] for identity in new_link.transaction_ids
+                )
+                states = await repository.write_transfer(
+                    link_id=new_link.id,
+                    outgoing=outgoing,
+                    incoming=incoming,
+                    action_id=action_id,
+                )
+            for identity, fact in plan.facts.items():
+                if identity not in states:
+                    states[identity] = await repository.write_kind(
+                        fact, kind="unclassified", action_id=action_id
+                    )
+            return change.result(
+                {identity: states[identity] for identity in plan.facts}
+            )
+
+    try:
+        return await change_once()
+    except RetryableDatabaseError:
+        return await change_once()
+
+
+async def _prepare_transfer_change(
+    session: AsyncSession,
+    repository: TransactionRepository,
+    transaction_id: UUID,
+    counterpart_id: UUID | None,
+) -> _TransferChangePlan:
+    anchor = await repository.get_active_fact(transaction_id)
+    if anchor is None:
+        raise TransferConfirmationNotFound
+    counterpart = None
+    if counterpart_id is not None:
+        counterpart = await repository.get_active_fact(counterpart_id)
+        if counterpart is None:
+            raise TransferConfirmationNotFound
+    link = await repository.get_active_transfer_link(transaction_id)
+    if link is None:
+        raise TransferConfirmationConflict
+    ended_link = _ConfirmedTransferLink.model_validate(link, from_attributes=True)
+    facts = {anchor.id: anchor}
+    for identity in ended_link.transaction_ids:
+        if identity != anchor.id:
+            previous_side = await repository.get_active_fact(identity)
+            if previous_side is None:
+                raise TransferConfirmationNotFound
+            facts[identity] = previous_side
+
+    outgoing, incoming = None, None
+    consents: list[TransferChangeConsent] = []
+    if counterpart is not None:
+        _validate_transfer_pair(anchor, counterpart)
+        await _validate_available_transfer_side(session, repository, counterpart)
+        if await is_mixed_transfer_debit(
+            session,
+            user_id=anchor.user_id,
+            source_movement_id=anchor.source_movement_id,
+        ):
+            raise TransferConfirmationConflict
+        facts[counterpart.id] = counterpart
+        outgoing, incoming = (
+            (anchor.id, counterpart.id)
+            if anchor.amount < 0
+            else (counterpart.id, anchor.id)
+        )
+        consents.append("own_accounts")
+        if counterpart.category_id is not None:
+            consents.append("clear_categories")
+    facts = dict(sorted(facts.items()))
+    effects = _TransferChangeEffects(
+        ended_link=ended_link,
+        proposed_outgoing_id=outgoing,
+        proposed_incoming_id=incoming,
+        affected=[
+            TransferChangeItem(
+                id=fact.id,
+                revision=fact.revision,
+                account_id=fact.account_id,
+                occurred_on=fact.occurred_on,
+                amount=fact.amount,
+                before_kind=fact.kind,
+                after_kind="transfer"
+                if fact.id in (outgoing, incoming)
+                else "unclassified",
+                before_category_id=fact.category_id,
+            )
+            for fact in facts.values()
+        ],
+    )
+    digest = sha256(
+        canonical_financial_json(
+            {
+                "user_id": str(anchor.user_id),
+                "action_type": "unlink_transfer"
+                if counterpart is None
+                else "replace_transfer",
+                "plan_version": _PLAN_VERSION,
+                "schema_version": _SCHEMA_VERSION,
+                "transaction_id": str(transaction_id),
+                "counterpart_transaction_id": None
+                if counterpart_id is None
+                else str(counterpart_id),
+                "effects": effects.model_dump(mode="json"),
+                "consents": list(consents),
+            }
+        )
+    ).hexdigest()
+    return _TransferChangePlan(link, facts, effects, consents, digest)
 
 
 async def _insert_transaction_action(

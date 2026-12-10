@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import Select, and_, case, select, tuple_
+from sqlalchemy import Select, and_, case, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -119,6 +119,23 @@ class TransactionRepository:
         state = (await self._session.scalars(statement)).one()
         return TransactionState.model_validate(state)
 
+    async def get_action_states(self, action_id: UUID) -> dict[UUID, TransactionState]:
+        statement = (
+            select(
+                FinancialActionTransaction.transaction_id,
+                FinancialActionTransaction.after_state,
+            )
+            .where(
+                FinancialActionTransaction.user_id == self._user_id,
+                FinancialActionTransaction.action_id == action_id,
+            )
+            .order_by(FinancialActionTransaction.transaction_id)
+        )
+        return {
+            identity: TransactionState.model_validate(state)
+            for identity, state in (await self._session.execute(statement)).tuples()
+        }
+
     async def has_active_refunds(self, original_id: UUID) -> bool:
         refunds = select(Transaction.id).where(
             Transaction.user_id == self._user_id,
@@ -126,6 +143,29 @@ class TransactionRepository:
             Transaction.cancelled_by_id.is_(None),
         )
         return bool(await self._session.scalar(select(refunds.exists())))
+
+    async def get_active_transfer_link(
+        self, transaction_id: UUID
+    ) -> TransferLink | None:
+        statement = (
+            select(TransferLink)
+            .where(
+                TransferLink.user_id == self._user_id,
+                TransferLink.ended_by_action_id.is_(None),
+                TransferLink.cancelled_by_id.is_(None),
+                or_(
+                    TransferLink.outgoing_transaction_id == transaction_id,
+                    TransferLink.incoming_transaction_id == transaction_id,
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+        return (await self._session.scalars(statement)).one_or_none()
+
+    async def end_transfer(self, link: TransferLink, *, action_id: UUID) -> None:
+        link.ended_by_action_id = action_id
+        # Release the old sides' active unique keys before inserting a replacement.
+        await self._session.flush()
 
     async def write_manual_category(
         self, fact: Transaction, *, category_id: UUID | None, action_id: UUID
