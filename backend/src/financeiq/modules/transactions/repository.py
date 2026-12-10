@@ -11,7 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from financeiq.db.financial_actions import FinancialActionTransaction
-from financeiq.modules.transactions.contracts import NewImportedFact
+from financeiq.modules.transactions.contracts import (
+    BasicTransactionKind,
+    NewImportedFact,
+)
 from financeiq.modules.transactions.models import Transaction
 from financeiq.shared.financial_evidence import TransactionKind, TransactionState
 
@@ -116,6 +119,14 @@ class TransactionRepository:
         state = (await self._session.scalars(statement)).one()
         return TransactionState.model_validate(state)
 
+    async def has_active_refunds(self, original_id: UUID) -> bool:
+        refunds = select(Transaction.id).where(
+            Transaction.user_id == self._user_id,
+            Transaction.refund_of_transaction_id == original_id,
+            Transaction.cancelled_by_id.is_(None),
+        )
+        return bool(await self._session.scalar(select(refunds.exists())))
+
     async def write_manual_category(
         self, fact: Transaction, *, category_id: UUID | None, action_id: UUID
     ) -> TransactionState:
@@ -123,6 +134,22 @@ class TransactionRepository:
         fact.category_id = category_id
         fact.category_origin = "manual"
         fact.categorization_rule_id = None
+        return await self._record_change(fact, before, action_id=action_id)
+
+    async def write_kind(
+        self, fact: Transaction, *, kind: BasicTransactionKind, action_id: UUID
+    ) -> TransactionState:
+        before = TransactionState.model_validate(fact, from_attributes=True)
+        fact.kind = kind
+        if kind == "unclassified":
+            fact.category_id = None
+            fact.category_origin = "none"
+            fact.categorization_rule_id = None
+        return await self._record_change(fact, before, action_id=action_id)
+
+    async def _record_change(
+        self, fact: Transaction, before: TransactionState, *, action_id: UUID
+    ) -> TransactionState:
         fact.last_action_id = action_id
         await self._session.flush()
         await self._session.refresh(fact, attribute_names=["revision"])

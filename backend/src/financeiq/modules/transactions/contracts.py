@@ -1,4 +1,4 @@
-"""Inputs for creating actual movements in an import confirmation."""
+"""Inputs for imported facts and basic economic classification."""
 
 from dataclasses import dataclass
 from datetime import date
@@ -6,7 +6,8 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-type InitialImportKind = Literal["income", "expense", "unclassified"]
+BasicTransactionKind = Literal["income", "expense", "unclassified"]
+type InitialImportKind = BasicTransactionKind
 
 
 @dataclass(frozen=True)

@@ -17,7 +17,10 @@ from financeiq.main import create_app
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
 from financeiq.modules.transactions.models import Transaction
 from financeiq.modules.transactions.repository import TransactionRepository
-from financeiq.modules.transactions.service import set_transaction_category
+from financeiq.modules.transactions.service import (
+    set_transaction_category,
+    set_transaction_kind,
+)
 from financeiq.shared.financial_evidence import TransactionState
 from tests.support.financial import (
     archive_account,
@@ -67,6 +70,27 @@ async def change_category(
             "category_id": category_id,
             "expected_revision": revision,
             "request_id": str(request_id or uuid4()),
+        },
+    )
+
+
+async def change_kind(
+    client: httpx.AsyncClient,
+    transaction_id: UUID,
+    kind: str,
+    revision: int,
+    request_id: UUID | None = None,
+    *,
+    clear_category: bool = False,
+) -> httpx.Response:
+    return await client.patch(
+        f"{TRANSACTIONS}/{transaction_id}/kind",
+        headers=write_headers(client),
+        json={
+            "kind": kind,
+            "expected_revision": revision,
+            "request_id": str(request_id or uuid4()),
+            "clear_category": clear_category,
         },
     )
 
@@ -613,10 +637,12 @@ async def wait_for_category_writer(
             await asyncio.sleep(0.01)
 
 
-async def test_deferred_category_audit_failure_rolls_back_the_whole_command(
+@pytest.mark.parametrize("command", ["category", "kind"])
+async def test_deferred_audit_failure_rolls_back_the_whole_command(
     transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
     financial_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
+    command: str,
 ) -> None:
     client, _ = transaction_clients
     owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
@@ -624,9 +650,17 @@ async def test_deferred_category_audit_failure_rolls_back_the_whole_command(
     async with financial_engine.begin() as connection:
         value = await book(connection, ("-100.00", "-25.00"), owner=owner)
         fact_id, unrelated_id = value.facts
+        if command == "kind":
+            await classify(
+                connection,
+                value,
+                fact_id,
+                kind="set_category",
+                changes={"category_id": category, "category_origin": "manual"},
+            )
         before = await snapshot(connection, fact_id)
     request_id = uuid4()
-    write = TransactionRepository.write_manual_category
+    write = TransactionRepository._record_change
     flushed = False
 
     async with create_session_factory(financial_engine)() as session:
@@ -634,14 +668,12 @@ async def test_deferred_category_audit_failure_rolls_back_the_whole_command(
         async def add_unplanned_audit(
             self: TransactionRepository,
             fact: Transaction,
+            before_state: TransactionState,
             *,
-            category_id: UUID | None,
             action_id: UUID,
         ) -> TransactionState:
             nonlocal flushed
-            after = await write(
-                self, fact, category_id=category_id, action_id=action_id
-            )
+            after = await write(self, fact, before_state, action_id=action_id)
             session.add(
                 FinancialActionTransaction(
                     user_id=owner,
@@ -656,17 +688,28 @@ async def test_deferred_category_audit_failure_rolls_back_the_whole_command(
             return after
 
         monkeypatch.setattr(
-            TransactionRepository, "write_manual_category", add_unplanned_audit
+            TransactionRepository, "_record_change", add_unplanned_audit
         )
         with pytest.raises(DatabaseError):
-            await set_transaction_category(
-                session,
-                user_id=owner,
-                transaction_id=fact_id,
-                category_id=category,
-                expected_revision=1,
-                request_id=request_id,
-            )
+            if command == "kind":
+                await set_transaction_kind(
+                    session,
+                    user_id=owner,
+                    transaction_id=fact_id,
+                    kind="unclassified",
+                    expected_revision=2,
+                    request_id=request_id,
+                    clear_category=True,
+                )
+            else:
+                await set_transaction_category(
+                    session,
+                    user_id=owner,
+                    transaction_id=fact_id,
+                    category_id=category,
+                    expected_revision=1,
+                    request_id=request_id,
+                )
 
     assert flushed
     async with financial_engine.connect() as connection:
@@ -678,12 +721,271 @@ async def test_deferred_category_audit_failure_rolls_back_the_whole_command(
             )
             == 0
         )
+        assert await connection.scalar(
+            text(
+                "SELECT count(*) FROM financial_action_transactions WHERE user_id=:id"
+            ),
+            {"id": owner},
+        ) == (3 if command == "kind" else 2)
+
+
+@pytest.mark.parametrize(
+    ("amount", "ordinary_kind", "origin"),
+    [
+        ("-100.00", "expense", "manual"),
+        ("100.00", "income", "rule"),
+        ("-100.00", "expense", "manual_none"),
+    ],
+)
+async def test_kind_change_persists_audit_and_replays_the_original_result(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    amount: str,
+    ordinary_kind: str,
+    origin: str,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    category_id = (
+        UUID(await create_category(client, ordinary_kind))
+        if origin != "manual_none"
+        else None
+    )
+    rule_id = None
+    if origin == "rule":
+        rule = await client.post(
+            "/api/v1/categorization-rules",
+            json={
+                "category_id": str(category_id),
+                "pattern": "x",
+                "priority": 1,
+                "is_active": True,
+            },
+            headers=write_headers(client),
+        )
+        assert rule.status_code == 201
+        rule_id = UUID(rule.json()["id"])
+    async with financial_engine.begin() as connection:
+        value = await book(connection, (amount,), owner=owner)
+        history = await confirmation(connection, value)
+        balance = await confirmation(connection, value, balance=True)
+        fact = value.facts[0]
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="set_category",
+            changes={
+                "category_id": category_id,
+                "category_origin": "rule" if rule_id is not None else "manual",
+                "categorization_rule_id": rule_id,
+            },
+        )
+        before = await snapshot(connection, fact)
+    async with financial_engine.begin() as connection:
+        await archive_account(connection, value)
+
+    original_view = (await client.get(f"{TRANSACTIONS}/{fact}")).json()
+    request_id = uuid4()
+    no_op = await change_kind(client, fact, ordinary_kind, 2, request_id)
+    assert no_op.status_code == 200 and no_op.json()["revision"] == 2
+    assert no_op.json()["category_id"] == original_view["category_id"]
+    if category_id is not None:
+        rejected = await change_kind(client, fact, "unclassified", 2, request_id)
+        assert rejected.status_code == 409
+        assert (await client.get(f"{TRANSACTIONS}/{fact}")).json() == original_view
+    clear_category = category_id is not None
+    changed = await change_kind(
+        client, fact, "unclassified", 2, request_id, clear_category=clear_category
+    )
+    assert changed.status_code == 200
+    assert changed.headers["cache-control"] == "no-store"
+    assert changed.json() == {
+        "id": str(fact),
+        "kind": "unclassified",
+        "category_id": None,
+        "category_origin": "none",
+        "categorization_rule_id": None,
+        "revision": 3,
+    }
+    new_view = original_view | changed.json()
+    assert (await client.get(f"{TRANSACTIONS}/{fact}")).json() == new_view
+    assert (await client.get(TRANSACTIONS, params={"kind": "unclassified"})).json()[
+        "items"
+    ] == [new_view]
+    assert (await client.get(TRANSACTIONS, params={"kind": ordinary_kind})).json()[
+        "items"
+    ] == []
+
+    wrong_kind = "income" if ordinary_kind == "expense" else "expense"
+    for rejected in (
+        await change_kind(client, fact, wrong_kind, 3),
+        await change_kind(client, fact, ordinary_kind, 2),
+        await change_kind(client, fact, ordinary_kind, 3, request_id),
+        await change_kind(client, fact, ordinary_kind, 3, value.action),
+    ):
+        assert rejected.status_code == 409
+    restored = await change_kind(client, fact, ordinary_kind, 3)
+    assert restored.status_code == 200
+    assert restored.json() == changed.json() | {"kind": ordinary_kind, "revision": 4}
+
+    async with financial_engine.connect() as connection:
+        audit = (
+            await connection.execute(
+                text(
+                    "SELECT a.id, a.action_type, a.account_id, a.details, "
+                    "i.before_state, i.after_state FROM financial_actions a "
+                    "JOIN financial_action_transactions i ON i.action_id=a.id "
+                    "WHERE a.request_id=:request_id"
+                ),
+                {"request_id": request_id},
+            )
+        ).one()
+        assert audit.action_type == "set_kind"
+        assert audit.account_id == value.account
+        assert audit.details["accepted_plan"]["parameters"] == {
+            "transaction_id": str(fact),
+            "kind": "unclassified",
+            "expected_revision": 2,
+            "clear_category": clear_category,
+        }
+        assert audit.before_state == before
+        assert audit.after_state == before | {
+            "kind": "unclassified",
+            "category_id": None,
+            "category_origin": "none",
+            "categorization_rule_id": None,
+            "last_action_id": str(audit.id),
+            "revision": 3,
+        }
+        invariants = await connection.execute(
+            text(
+                "SELECT a.facts_version,h.revocation_action_id,b.revocation_action_id,"
+                "t.source_movement_id,accepted.details->'result'->'classifications'->0"
+                "->'state'->>'kind' FROM accounts a "
+                "JOIN history_confirmations h ON h.account_id=a.id "
+                "JOIN balance_confirmations b ON b.account_id=a.id "
+                "JOIN transactions t ON t.account_id=a.id "
+                "JOIN financial_actions accepted ON accepted.id=:accepted "
+                "WHERE a.id=:account AND h.id=:history AND b.id=:balance AND t.id=:fact"
+            ),
+            {
+                "account": value.account,
+                "history": history,
+                "balance": balance,
+                "fact": fact,
+                "accepted": value.action,
+            },
+        )
+        assert invariants.one() == (1, None, None, value.movements[0], ordinary_kind)
+
+    replayed = await change_kind(
+        client, fact, "unclassified", 2, request_id, clear_category=clear_category
+    )
+    assert replayed.status_code == 200 and replayed.json() == changed.json()
+    async with financial_engine.begin() as connection:
+        await cancel(connection, value)
+    assert (await change_kind(client, fact, "unclassified", 4)).status_code == 404
+    replayed = await change_kind(
+        client, fact, "unclassified", 2, request_id, clear_category=clear_category
+    )
+    assert replayed.status_code == 200 and replayed.json() == changed.json()
+
+
+async def test_kind_change_preserves_relationships_and_owner_scope(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        value = await book(
+            connection, ("-100.00", "30.00", "40.00", "-50.00"), owner=owner
+        )
+        original, linked, unlinked, outgoing = value.facts
+        await classify(
+            connection,
+            value,
+            linked,
+            kind="link_refund",
+            changes={"kind": "refund", "refund_of_transaction_id": original},
+        )
+        await classify(
+            connection,
+            value,
+            unlinked,
+            kind="confirm_unlinked_refund",
+            changes={"kind": "refund", "category_origin": "manual"},
+            consents=["unlinked_refund", "unverified_limit"],
+        )
+        await transfer(connection, value, outgoing)
+        before = [await snapshot(connection, fact) for fact in value.facts]
+
+    missing = await change_kind(other, uuid4(), "unclassified", 1)
+    foreign = await change_kind(other, original, "unclassified", 1)
+    assert missing.status_code == foreign.status_code == 404
+    assert missing.json() == foreign.json()
+    for fact, revision in ((original, 1), (linked, 2), (unlinked, 2), (outgoing, 2)):
+        response = await change_kind(
+            client, fact, "unclassified", revision, clear_category=True
+        )
+        assert (
+            response.status_code == 409
+            and response.json()["error"]["code"] == "conflict"
+        )
+    async with financial_engine.connect() as connection:
+        assert [await snapshot(connection, fact) for fact in value.facts] == before
+
+
+async def test_mixed_transfer_debit_stays_unclassified(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    amounts = ("-1010.00", "1000.00")
+    async with financial_engine.begin() as connection:
+        value = await book(connection, amounts, owner=owner, transfer_row=True)
+
+    fact = value.facts[0]
+    response = await change_kind(client, fact, "expense", 1)
+    assert response.status_code == 409
+    view = (await client.get(f"{TRANSACTIONS}/{fact}")).json()
+    assert view["kind"] == "unclassified" and view["amount"] == amounts[0]
+    assert view["revision"] == 1
+
+
+@pytest.mark.parametrize("same_request", [False, True])
+async def test_concurrent_kind_changes_apply_one_revision(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    same_request: bool,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        value = await book(connection, owner=owner)
+    fact = value.facts[0]
+    request_id = uuid4()
+    responses = await asyncio.gather(
+        change_kind(client, fact, "unclassified", 1, request_id),
+        change_kind(
+            client, fact, "unclassified", 1, request_id if same_request else uuid4()
+        ),
+    )
+    assert sorted(response.status_code for response in responses) == (
+        [200, 200] if same_request else [200, 409]
+    )
+    for response in responses:
+        if response.status_code == 200:
+            assert response.json()["revision"] == 2
+    async with financial_engine.connect() as connection:
         assert (
             await connection.scalar(
                 text(
-                    "SELECT count(*) FROM financial_action_transactions WHERE user_id=:id"
+                    "SELECT count(*) FROM financial_action_transactions WHERE transaction_id=:id"
                 ),
-                {"id": owner},
+                {"id": fact},
             )
             == 2
         )

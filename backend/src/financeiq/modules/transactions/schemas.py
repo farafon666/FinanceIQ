@@ -1,4 +1,4 @@
-"""HTTP contracts for transaction reads and manual category changes."""
+"""HTTP contracts for transaction reads and changes."""
 
 from datetime import date
 from typing import Literal
@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from financeiq.api.scalars import CalendarDate, MoneyAmount
+from financeiq.modules.transactions.contracts import BasicTransactionKind
 from financeiq.shared.financial_evidence import TransactionKind
 
 
@@ -48,6 +49,30 @@ class TransactionCategoryResponse(BaseModel):
     category_origin: Literal["none", "manual", "rule", "inherited"]
     categorization_rule_id: UUID | None
     revision: int
+
+
+class TransactionKindRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    kind: BasicTransactionKind
+    expected_revision: int = Field(strict=True, gt=0, le=2**63 - 1)
+    request_id: UUID
+    clear_category: bool = Field(
+        default=False,
+        strict=True,
+        description="Explicitly remove the assigned category when moving to unclassified.",
+    )
+
+    @field_validator("clear_category")
+    @classmethod
+    def _validate_clear_category(cls, value: bool, info: ValidationInfo) -> bool:
+        if value and "kind" in info.data and info.data["kind"] != "unclassified":
+            raise ValueError("Only an unclassified change can clear the category.")
+        return value
+
+
+class TransactionKindResponse(TransactionCategoryResponse):
+    kind: BasicTransactionKind
 
 
 class TransactionResponse(TransactionCategoryResponse):

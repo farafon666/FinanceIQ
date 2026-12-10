@@ -20,6 +20,8 @@ from financeiq.modules.transactions.repository import TransactionFilters
 from financeiq.modules.transactions.schemas import (
     TransactionCategoryRequest,
     TransactionCategoryResponse,
+    TransactionKindRequest,
+    TransactionKindResponse,
     TransactionListResponse,
     TransactionQuery,
     TransactionResponse,
@@ -39,6 +41,18 @@ _read_errors: dict[int | str, dict[str, Any]] = {
     500: {"model": ErrorResponse, "description": "Internal error"},
 }
 _not_found = {"model": ErrorResponse, "description": "Resource not found"}
+_write_errors = _read_errors | {
+    400: {"model": ErrorResponse, "description": "Invalid JSON"},
+    403: {"model": ErrorResponse, "description": "Origin or CSRF token rejected"},
+    404: _not_found,
+    415: {"model": ErrorResponse, "description": "Unsupported media type"},
+}
+_write_headers = {
+    "parameters": [
+        {"name": name, "in": "header", "required": True, "schema": {"type": "string"}}
+        for name in ("Origin", CSRF_HEADER)
+    ]
+}
 
 
 @router.get("", responses=_read_errors)
@@ -91,26 +105,9 @@ async def read_transaction(
 
 @router.patch(
     "/{transaction_id}/category",
-    responses=_read_errors
-    | {
-        400: {"model": ErrorResponse, "description": "Invalid JSON"},
-        403: {"model": ErrorResponse, "description": "Origin or CSRF token rejected"},
-        404: _not_found,
-        409: {"model": ErrorResponse, "description": "Category change conflict"},
-        415: {"model": ErrorResponse, "description": "Unsupported media type"},
-    },
-    openapi_extra=json_request_body(TransactionCategoryRequest)
-    | {
-        "parameters": [
-            {
-                "name": name,
-                "in": "header",
-                "required": True,
-                "schema": {"type": "string"},
-            }
-            for name in ("Origin", CSRF_HEADER)
-        ]
-    },
+    responses=_write_errors
+    | {409: {"model": ErrorResponse, "description": "Category change conflict"}},
+    openapi_extra=json_request_body(TransactionCategoryRequest) | _write_headers,
 )
 async def patch_transaction_category(
     transaction_id: UUID,
@@ -133,3 +130,35 @@ async def patch_transaction_category(
     except service.CategoryChangeConflict:
         raise HTTPException(status_code=409) from None
     return TransactionCategoryResponse.model_validate(result)
+
+
+@router.patch(
+    "/{transaction_id}/kind",
+    responses=_write_errors
+    | {
+        409: {"model": ErrorResponse, "description": "Economic classification conflict"}
+    },
+    openapi_extra=json_request_body(TransactionKindRequest) | _write_headers,
+)
+async def patch_transaction_kind(
+    transaction_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> TransactionKindResponse:
+    payload = await read_json_model(request, TransactionKindRequest)
+    try:
+        result = await service.set_transaction_kind(
+            session,
+            user_id=current.user_id,
+            transaction_id=transaction_id,
+            kind=payload.kind,
+            expected_revision=payload.expected_revision,
+            request_id=payload.request_id,
+            clear_category=payload.clear_category,
+        )
+    except service.KindChangeNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.KindChangeConflict:
+        raise HTTPException(status_code=409) from None
+    return TransactionKindResponse.model_validate(result)

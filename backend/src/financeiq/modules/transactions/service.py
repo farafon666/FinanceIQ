@@ -1,4 +1,4 @@
-"""Read, categorize and record financial facts for a verified owner."""
+"""Read, classify and record financial facts for a verified owner."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,13 +18,19 @@ from financeiq.modules.categories.service import (
     CategoryNotFound,
     is_category_assignable,
 )
-from financeiq.modules.imports.queries import ImportInsert, get_import_inserts
+from financeiq.modules.imports.queries import (
+    ImportInsert,
+    get_import_inserts,
+    is_mixed_transfer_debit,
+)
 from financeiq.modules.transactions.contracts import (
+    BasicTransactionKind,
     InvalidImportedFact,
     NewImportedFact,
 )
 from financeiq.modules.transactions.domain import (
     manual_category_direction,
+    matches_kind_sign,
     validate_imported_facts,
 )
 from financeiq.modules.transactions.repository import (
@@ -35,7 +41,9 @@ from financeiq.modules.transactions.repository import (
 )
 from financeiq.shared.financial_evidence import (
     ActionEvidence,
+    ActionType,
     EvidencePlan,
+    TransactionKind,
     TransactionState,
     canonical_financial_json,
 )
@@ -52,6 +60,14 @@ class CategoryChangeConflict(Exception):
     """The request or current financial state conflicts with the change."""
 
 
+class KindChangeNotFound(Exception):
+    """The operation is absent from the owner's writable scope."""
+
+
+class KindChangeConflict(Exception):
+    """The request or current financial state conflicts with the change."""
+
+
 @dataclass(frozen=True)
 class TransactionCategoryChange:
     id: UUID
@@ -59,6 +75,11 @@ class TransactionCategoryChange:
     category_origin: str
     categorization_rule_id: UUID | None
     revision: int
+
+
+@dataclass(frozen=True)
+class TransactionKindChange(TransactionCategoryChange):
+    kind: TransactionKind
 
 
 async def create_imported_facts(
@@ -195,31 +216,14 @@ async def set_transaction_category(
                 if not assignable:
                     raise CategoryChangeConflict
 
-            plan = EvidencePlan(
-                user_id=user_id,
-                action_type="set_category",
-                account_id=fact.account_id,
-                source_attempt_id=None,
-                consents=[],
-                parameters=parameters,
-            )
-            digest = sha256(
-                canonical_financial_json(
-                    plan.model_dump(mode="json")
-                    | {"plan_version": _PLAN_VERSION, "schema_version": _SCHEMA_VERSION}
-                )
-            ).digest()
-            action_id = await insert_financial_action(
+            action_id = await _insert_classification_action(
                 session,
                 user_id=user_id,
+                transaction_id=transaction_id,
                 request_id=request_id,
-                plan_version=_PLAN_VERSION,
-                schema_version=_SCHEMA_VERSION,
-                plan_digest=digest,
-                evidence=ActionEvidence(
-                    accepted_plan=plan,
-                    result={"transaction_ids": [str(transaction_id)]},
-                ),
+                action_type="set_category",
+                account_id=fact.account_id,
+                parameters=parameters,
             )
             return await repository.write_manual_category(
                 fact, category_id=category_id, action_id=action_id
@@ -235,4 +239,126 @@ async def set_transaction_category(
         category_origin=state.category_origin,
         categorization_rule_id=state.categorization_rule_id,
         revision=state.revision,
+    )
+
+
+async def set_transaction_kind(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    transaction_id: UUID,
+    kind: BasicTransactionKind,
+    expected_revision: int,
+    request_id: UUID,
+    clear_category: bool = False,
+) -> TransactionKindChange:
+    parameters: dict[str, JsonValue] = {
+        "transaction_id": str(transaction_id),
+        "kind": kind,
+        "expected_revision": expected_revision,
+        "clear_category": clear_category,
+    }
+
+    async def change_once() -> TransactionState:
+        async with transaction(session):
+            await lock_financial_owner(session, user_id)
+            repository = TransactionRepository(session, user_id=user_id)
+            saved = await get_financial_action(
+                session, user_id=user_id, request_id=request_id
+            )
+            if saved is not None:
+                if saved.action_type != "set_kind":
+                    raise KindChangeConflict
+                evidence = ActionEvidence.model_validate(saved.details)
+                if evidence.accepted_plan.parameters != parameters:
+                    raise KindChangeConflict
+                return await repository.get_action_state(saved.id, transaction_id)
+
+            fact = await repository.get_active_fact(transaction_id)
+            if fact is None:
+                raise KindChangeNotFound
+            await lock_financial_rows(
+                session,
+                user_id,
+                account_ids=(fact.account_id,),
+                transaction_ids=(transaction_id,),
+            )
+            if (
+                fact.revision != expected_revision
+                or fact.kind in ("transfer", "refund")
+                or not matches_kind_sign(kind, fact.amount)
+            ):
+                raise KindChangeConflict
+            if kind == "expense" and await is_mixed_transfer_debit(
+                session, user_id=user_id, source_movement_id=fact.source_movement_id
+            ):
+                raise KindChangeConflict
+            if fact.kind == kind:
+                return TransactionState.model_validate(fact, from_attributes=True)
+            if kind == "unclassified" and (
+                (fact.category_id is not None and not clear_category)
+                or await repository.has_active_refunds(transaction_id)
+            ):
+                raise KindChangeConflict
+
+            action_id = await _insert_classification_action(
+                session,
+                user_id=user_id,
+                transaction_id=transaction_id,
+                request_id=request_id,
+                action_type="set_kind",
+                account_id=fact.account_id,
+                parameters=parameters,
+            )
+            return await repository.write_kind(fact, kind=kind, action_id=action_id)
+
+    try:
+        state = await change_once()
+    except RetryableDatabaseError:
+        state = await change_once()
+    return TransactionKindChange(
+        id=transaction_id,
+        kind=state.kind,
+        category_id=state.category_id,
+        category_origin=state.category_origin,
+        categorization_rule_id=state.categorization_rule_id,
+        revision=state.revision,
+    )
+
+
+async def _insert_classification_action(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    transaction_id: UUID,
+    request_id: UUID,
+    action_type: ActionType,
+    account_id: UUID,
+    parameters: dict[str, JsonValue],
+) -> UUID:
+    plan = EvidencePlan(
+        user_id=user_id,
+        action_type=action_type,
+        account_id=account_id,
+        source_attempt_id=None,
+        consents=[],
+        parameters=parameters,
+    )
+    digest = sha256(
+        canonical_financial_json(
+            plan.model_dump(mode="json")
+            | {"plan_version": _PLAN_VERSION, "schema_version": _SCHEMA_VERSION}
+        )
+    ).digest()
+    return await insert_financial_action(
+        session,
+        user_id=user_id,
+        request_id=request_id,
+        plan_version=_PLAN_VERSION,
+        schema_version=_SCHEMA_VERSION,
+        plan_digest=digest,
+        evidence=ActionEvidence(
+            accepted_plan=plan,
+            result={"transaction_ids": [str(transaction_id)]},
+        ),
     )

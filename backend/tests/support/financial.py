@@ -120,6 +120,7 @@ async def book(
     before_accept: str | None = None,
     audit: bool = True,
     result_overrides: dict[str, object] | None = None,
+    transfer_row: bool = False,
 ) -> Book:
     if owner is None:
         owner = uuid4()
@@ -163,8 +164,44 @@ async def book(
         ),
         {"id": mapping, "owner": owner, "attempt": attempt, "account": account},
     )
-    for index, (amount, movement) in enumerate(zip(amounts, movements, strict=True)):
+    incoming_account = None
+    if transfer_row:
+        assert len(amounts) == 2
+        incoming_account, incoming_mapping = uuid4(), uuid4()
+        await connection.execute(
+            text(
+                "INSERT INTO accounts(id,user_id,name,currency_code) "
+                "VALUES (:id,:owner,'Synthetic destination','RUB')"
+            ),
+            {"id": incoming_account, "owner": owner},
+        )
+        await connection.execute(
+            text(
+                "INSERT INTO import_account_mappings(id,user_id,attempt_id,source_account_name,account_id) "
+                "VALUES (:id,:owner,:attempt,'Synthetic destination',:account)"
+            ),
+            {
+                "id": incoming_mapping,
+                "owner": owner,
+                "attempt": attempt,
+                "account": incoming_account,
+            },
+        )
         row = uuid4()
+        rows = (row, row)
+        sides = ("outgoing", "incoming")
+        mappings = (mapping, incoming_mapping)
+        accounts = (account, incoming_account)
+    else:
+        rows = tuple(uuid4() for _ in amounts)
+        sides = ("single",) * len(amounts)
+        mappings = (mapping,) * len(amounts)
+        accounts = (account,) * len(amounts)
+
+    for index, (row, amount) in enumerate(zip(rows, amounts, strict=True)):
+        if transfer_row and index == 1:
+            break
+        sheet = "Расходы" if Decimal(amount) < 0 else "Доходы"
         await connection.execute(
             text(
                 "INSERT INTO import_rows(id,user_id,attempt_id,sheet_name,row_number,source_values) "
@@ -174,23 +211,27 @@ async def book(
                 "id": row,
                 "owner": owner,
                 "attempt": attempt,
-                "sheet": "Расходы" if Decimal(amount) < 0 else "Доходы",
+                "sheet": "Переводы" if transfer_row else sheet,
                 "number": index + 3,
             },
         )
+    for movement, row, amount, side, mapped, target in zip(
+        movements, rows, amounts, sides, mappings, accounts, strict=True
+    ):
         await connection.execute(
             text(
                 "INSERT INTO import_movements(id,user_id,attempt_id,row_id,mapping_id,side,account_id,"
                 "occurred_on,amount,source_comment,fingerprint) VALUES "
-                "(:id,:owner,:attempt,:row,:mapping,'single',:account,:day,:amount,'',:fingerprint)"
+                "(:id,:owner,:attempt,:row,:mapping,:side,:account,:day,:amount,'',:fingerprint)"
             ),
             {
                 "id": movement,
                 "owner": owner,
                 "attempt": attempt,
                 "row": row,
-                "mapping": mapping,
-                "account": account,
+                "mapping": mapped,
+                "side": side,
+                "account": target,
                 "amount": Decimal(amount),
                 "fingerprint": b"f" * 32,
                 "day": date.fromisoformat(occurred_on),
@@ -206,6 +247,7 @@ async def book(
             before_accept=before_accept,
             audit=audit,
             result_overrides=result_overrides,
+            incoming_account=incoming_account,
         )
     return value
 
@@ -219,6 +261,7 @@ async def accept_book(
     before_accept: str | None = None,
     audit: bool = True,
     result_overrides: dict[str, object] | None = None,
+    incoming_account: UUID | None = None,
 ) -> None:
     owner, account, attempt, action_id = (
         value.owner,
@@ -227,6 +270,16 @@ async def accept_book(
         value.action,
     )
     facts, movements = value.facts, value.movements
+    if incoming_account is None:
+        source_row_count = len(amounts)
+        accounts = (account,) * len(amounts)
+        kinds = tuple(
+            "expense" if Decimal(amount) < 0 else "income" for amount in amounts
+        )
+    else:
+        source_row_count = 1
+        accounts = (account, incoming_account)
+        kinds = ("unclassified", "unclassified")
     results = [
         {
             "movement_id": str(movement),
@@ -243,14 +296,14 @@ async def accept_book(
     }
     result: dict[str, object] = {
         "movements": results,
-        "source_row_count": len(amounts),
+        "source_row_count": source_row_count,
         "movement_count": len(amounts),
         "transaction_ids": [str(f) for f in facts],
         "classifications": [
             {
                 "transaction_id": str(fact),
                 "state": {
-                    "kind": "expense" if Decimal(amount) < 0 else "income",
+                    "kind": kind,
                     "category_id": None,
                     "category_origin": "none",
                     "categorization_rule_id": None,
@@ -261,15 +314,15 @@ async def accept_book(
                     "cancelled_by_id": None,
                 },
             }
-            for fact, amount in zip(facts, amounts, strict=True)
+            for fact, kind in zip(facts, kinds, strict=True)
         ],
         "facts": [
             {
                 "transaction_id": str(f),
-                "account_id": str(account),
+                "account_id": str(target),
                 "occurred_on": occurred_on,
             }
-            for f in facts
+            for f, target in zip(facts, accounts, strict=True)
         ],
     }
     result |= result_overrides or {}
@@ -282,7 +335,9 @@ async def accept_book(
         parameters=parameters,
         result=result,
     )
-    for amount, fact, movement in zip(amounts, facts, movements, strict=True):
+    for amount, fact, movement, target, kind in zip(
+        amounts, facts, movements, accounts, kinds, strict=True
+    ):
         await connection.execute(
             text(
                 "UPDATE import_movements SET decision='insert',result_transaction_id=:fact WHERE id=:movement"
@@ -297,10 +352,10 @@ async def accept_book(
             {
                 "id": fact,
                 "owner": owner,
-                "account": account,
+                "account": target,
                 "movement": movement,
                 "amount": Decimal(amount),
-                "kind": "expense" if Decimal(amount) < 0 else "income",
+                "kind": kind,
                 "action": action_id,
                 "day": date.fromisoformat(occurred_on),
             },
@@ -310,12 +365,13 @@ async def accept_book(
     await connection.execute(
         text(
             "UPDATE import_attempts SET status='preview',excel_date_system='1900',preview_digest=:digest,"
-            "preview_plan=CAST(:plan AS jsonb),source_row_count=:count,movement_count=:count WHERE id=:id"
+            "preview_plan=CAST(:plan AS jsonb),source_row_count=:rows,movement_count=:count WHERE id=:id"
         ),
         {
             "id": attempt,
             "digest": b"e" * 32,
             "plan": json.dumps(details["accepted_plan"]),
+            "rows": source_row_count,
             "count": len(amounts),
         },
     )

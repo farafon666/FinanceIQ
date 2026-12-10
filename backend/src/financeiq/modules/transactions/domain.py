@@ -1,4 +1,4 @@
-"""Financial checks for imported facts and manual categorization."""
+"""Financial checks for imported facts and manual decisions."""
 
 from collections.abc import Sequence
 from dataclasses import replace
@@ -8,10 +8,21 @@ from zoneinfo import ZoneInfo
 
 from financeiq.modules.categories.domain import CategoryKind
 from financeiq.modules.transactions.contracts import (
+    BasicTransactionKind,
     InvalidImportedFact,
     NewImportedFact,
 )
 from financeiq.shared.money import validate_stored_money
+
+
+def matches_kind_sign(kind: BasicTransactionKind, amount: Decimal) -> bool:
+    match kind:
+        case "income":
+            return amount > 0
+        case "expense":
+            return amount < 0
+        case "unclassified":
+            return not amount.is_zero()
 
 
 def manual_category_direction(
@@ -49,9 +60,7 @@ def validate_imported_facts(
             raise InvalidImportedFact("The imported comment exceeds the storage limit.")
         if fact.kind not in ("income", "expense", "unclassified"):
             raise InvalidImportedFact("Invalid initial kind for an imported fact.")
-        if (fact.kind == "income" and amount < 0) or (
-            fact.kind == "expense" and amount > 0
-        ):
+        if not matches_kind_sign(fact.kind, amount):
             raise InvalidImportedFact("The amount does not match the confirmed kind.")
         validated.append(replace(fact, amount=amount))
     return tuple(validated)
