@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -162,6 +162,7 @@ async def test_committed_facts_preserve_provenance_audit_and_api_fields(
     client, other = transaction_clients
     owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
     amounts = ("12.30", "-12.30", "-12.30")
+    anchor_day = DAY - timedelta(days=1)
     async with financial_engine.begin() as connection:
         value = await book(
             connection, amounts, owner=owner, accept=False, occurred_on=DAY.isoformat()
@@ -169,9 +170,25 @@ async def test_committed_facts_preserve_provenance_audit_and_api_fields(
         history = await confirmation(
             connection, value, start=DAY.isoformat(), end=DAY.isoformat()
         )
-        balance = await confirmation(
-            connection, value, start=DAY.isoformat(), balance=True
+        overlapping_history = await confirmation(
+            connection, value, start=anchor_day.isoformat(), end=DAY.isoformat()
         )
+        balance = await confirmation(
+            connection, value, start=anchor_day.isoformat(), balance=True
+        )
+
+    account_path = f"/api/v1/accounts/{value.account}"
+    balance_path = f"{account_path}/balance/{DAY}"
+    response = await client.get(balance_path)
+    assert response.status_code == 200, response.text
+    estimated = response.json()
+    assert estimated["status"] == "estimated"
+    assert estimated["balance"] == "0.00"
+    assert estimated["anchor"] == {
+        "confirmation_id": str(balance),
+        "balance_date": anchor_day.isoformat(),
+    }
+
     first, second, third = new_facts(value, amounts)
     facts = (replace(first, amount=Decimal("12.300"), kind="income"), second, third)
     factory = create_session_factory(financial_engine)
@@ -210,24 +227,38 @@ async def test_committed_facts_preserve_provenance_audit_and_api_fields(
             text("SELECT facts_version FROM accounts WHERE id=:id"),
             {"id": value.account},
         ) == len(facts)
-        assert (
-            await connection.scalar(
-                text(
-                    "SELECT revocation_action_id FROM history_confirmations WHERE id=:id"
-                ),
-                {"id": history},
-            )
-            == value.action
+        revocations = await connection.execute(
+            text(
+                "SELECT id, revocation_action_id FROM history_confirmations "
+                "WHERE account_id=:account"
+            ),
+            {"account": value.account},
         )
-        assert (
-            await connection.scalar(
-                text(
-                    "SELECT revocation_action_id FROM balance_confirmations WHERE id=:id"
-                ),
-                {"id": balance},
-            )
-            is None
+        assert dict(revocations.tuples().all()) == {
+            history: value.action,
+            overlapping_history: value.action,
+        }
+
+    for confirmation_id in (history, overlapping_history):
+        response = await client.get(
+            f"{account_path}/history-confirmations/{confirmation_id}"
         )
+        assert response.status_code == 200, response.text
+        assert response.json()["revocation_reason"] == "facts_added"
+
+    response = await client.get(balance_path)
+    assert response.status_code == 200, response.text
+    assert response.json() == estimated | {
+        "status": "unknown",
+        "balance": None,
+        "reason": "incomplete_history",
+    }
+
+    response = await client.get(f"{account_path}/balance/{anchor_day}")
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "confirmed"
+    assert response.json()["balance"] == estimated["balance"]
+    assert response.json()["anchor"] == estimated["anchor"]
 
     response = await client.get(TRANSACTIONS)
     assert response.status_code == 200

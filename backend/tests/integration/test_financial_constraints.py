@@ -535,9 +535,26 @@ async def test_external_relationships_block_cancellation(
                         "refund_of_transaction_id": original.facts[0],
                     },
                 )
+        history = await confirmation(connection, value)
+
+    effects_query = text(
+        "SELECT a.facts_version, h.revocation_action_id "
+        "FROM accounts a JOIN history_confirmations h "
+        "ON h.user_id=a.user_id AND h.account_id=a.id WHERE h.id=:id"
+    )
+    params = {"id": history}
     async with rejected(financial_engine) as connection:
-        await cancel(connection, value)
+        cancellation = await cancel(connection, value)
+        action_id = await connection.scalar(
+            text("SELECT action_id FROM import_cancellations WHERE id=:id"),
+            {"id": cancellation},
+        )
+        assert action_id is not None
+        effects = await connection.execute(effects_query, params)
+        assert effects.tuples().one() == (2, action_id)
     async with financial_engine.connect() as connection:
+        effects = await connection.execute(effects_query, params)
+        assert effects.tuples().one() == (1, None)
         assert (
             await connection.scalar(text("SELECT count(*) FROM import_cancellations"))
             == 0
@@ -550,6 +567,13 @@ async def test_external_relationships_block_cancellation(
             )
             == 0
         )
+        active_fact = await connection.scalar(
+            text(
+                "SELECT id FROM transactions WHERE id=:id AND cancelled_by_id IS NULL"
+            ),
+            {"id": value.facts[0]},
+        )
+        assert active_fact == value.facts[0]
 
 
 async def test_cancelled_external_observation_no_longer_blocks_original(
