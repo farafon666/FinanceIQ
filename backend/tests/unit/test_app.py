@@ -95,6 +95,8 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/transactions/{transaction_id}/confirm-transfer",
                         "/api/v1/transactions/{transaction_id}/transfer-change/preview",
                         "/api/v1/transactions/{transaction_id}/transfer-change",
+                        "/api/v1/transactions/{transaction_id}/refund-change/preview",
+                        "/api/v1/transactions/{transaction_id}/refund-change",
                     },
                 )
                 operation = schema["paths"]["/api/v1/health"]["get"]
@@ -147,6 +149,41 @@ class ApplicationTests(unittest.TestCase):
                 self.assertEqual(
                     set(cases["unlink"]["required"]), {"operation"} | unlink_fields
                 )
+
+    def test_refund_change_openapi_describes_protected_operations(self) -> None:
+        schema = create_app().openapi()
+        models = schema["components"]["schemas"]
+        for suffix in ("/preview", ""):
+            with self.subTest(suffix=suffix):
+                path = "/api/v1/transactions/{transaction_id}/refund-change" + suffix
+                operation = schema["paths"][path]["post"]
+                headers = {
+                    parameter["name"]
+                    for parameter in operation["parameters"]
+                    if parameter["in"] == "header" and parameter["required"]
+                }
+                self.assertEqual(headers, {"Origin", "X-CSRF-Token"})
+                request = operation["requestBody"]["content"]["application/json"]
+                model = models[request["schema"]["$ref"].rsplit("/", 1)[1]]
+                self.assertEqual(model["discriminator"]["propertyName"], "operation")
+                cases = {
+                    name: models[ref.rsplit("/", 1)[1]]
+                    for name, ref in model["discriminator"]["mapping"].items()
+                }
+                shared = (
+                    {"operation"}
+                    if suffix
+                    else {"operation", "request_id", "preview_digest"}
+                )
+                self.assertEqual(set(cases), {"link", "unlink", "confirm_unlinked"})
+                self.assertEqual(
+                    set(cases["link"]["required"]), shared | {"original_transaction_id"}
+                )
+                self.assertEqual(set(cases["unlink"]["required"]), shared)
+                required = shared | {"category_id"}
+                if not suffix:
+                    required |= {"unlinked_refund", "unverified_limit"}
+                self.assertEqual(set(cases["confirm_unlinked"]["required"]), required)
 
     def test_categories_openapi_describes_protected_writes(self) -> None:
         schema = create_app().openapi()

@@ -26,16 +26,27 @@ from financeiq.modules.imports.queries import (
 )
 from financeiq.modules.transactions.contracts import (
     BasicTransactionKind,
+    ConfirmUnlinkedRefund,
     InvalidImportedFact,
+    LinkRefund,
     NewImportedFact,
+    RefundChangeEffects,
+    RefundChangePreview,
+    RefundChangeResult,
+    RefundChoice,
+    RefundClassification,
+    RefundConsent,
+    RefundOriginal,
     TransferChangeConsent,
     TransferChangedSide,
     TransferChangeItem,
     TransferSide,
+    UnlinkRefund,
 )
 from financeiq.modules.transactions.domain import (
     manual_category_direction,
     matches_kind_sign,
+    refund_category_direction,
     validate_imported_facts,
 )
 from financeiq.modules.transactions.models import Transaction, TransferLink
@@ -80,6 +91,14 @@ class TransferConfirmationNotFound(Exception):
 
 class TransferConfirmationConflict(Exception):
     """The request or current state conflicts with the transfer decision."""
+
+
+class RefundChangeNotFound(Exception):
+    """A selected operation or category is outside the owner's scope."""
+
+
+class RefundChangeConflict(Exception):
+    """The requested refund change conflicts with the current financial state."""
 
 
 @dataclass(frozen=True)
@@ -821,4 +840,299 @@ async def _insert_transaction_action(
             accepted_plan=plan,
             result={"transaction_ids": [str(identity) for identity in transaction_ids]},
         ),
+    )
+
+
+@dataclass(frozen=True)
+class _RefundPlan:
+    fact: Transaction
+    originals: tuple[Transaction, ...]
+    effects: RefundChangeEffects
+    historical_original: RefundOriginal | None
+    digest: str
+
+
+_REFUND_ACTIONS: dict[str, ActionType] = {
+    "link": "link_refund",
+    "unlink": "unlink_refund",
+    "confirm_unlinked": "confirm_unlinked_refund",
+}
+
+
+async def preview_refund_change(
+    session: AsyncSession, *, user_id: UUID, transaction_id: UUID, choice: RefundChoice
+) -> RefundChangePreview:
+    async with transaction(session, read_only_snapshot=True):
+        repository = TransactionRepository(session, user_id=user_id)
+        plan = await _prepare_refund_change(
+            session, repository, user_id, transaction_id, choice
+        )
+        return RefundChangePreview.model_validate(
+            plan.effects.model_dump() | {"preview_digest": plan.digest}
+        )
+
+
+async def change_refund(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    transaction_id: UUID,
+    choice: RefundChoice,
+    request_id: UUID,
+    preview_digest: str,
+    accepted_consents: Sequence[RefundConsent],
+) -> RefundChangeResult:
+    action_type = _REFUND_ACTIONS[choice.operation]
+    request: dict[str, JsonValue] = {
+        "transaction_id": str(transaction_id),
+        "choice": _refund_choice_parameters(choice),
+        "preview_digest": preview_digest,
+        "consents": [consent for consent in sorted(accepted_consents)],
+    }
+    category_id = (
+        choice.category_id if isinstance(choice, ConfirmUnlinkedRefund) else None
+    )
+
+    async def change_once() -> RefundChangeResult:
+        async with transaction(session):
+            await lock_financial_owner(session, user_id)
+            repository = TransactionRepository(session, user_id=user_id)
+            saved = await get_financial_action(
+                session, user_id=user_id, request_id=request_id
+            )
+            if saved is not None:
+                if saved.action_type != action_type:
+                    raise RefundChangeConflict
+                parameters = ActionEvidence.model_validate(
+                    saved.details
+                ).accepted_plan.parameters
+                if parameters.get("request") != request:
+                    raise RefundChangeConflict
+                effects = RefundChangeEffects.model_validate(parameters["effects"])
+                state = await repository.get_action_state(saved.id, transaction_id)
+                return _refund_change_result(effects, state.revision)
+
+            plan = await _prepare_refund_change(
+                session, repository, user_id, transaction_id, choice
+            )
+            facts = (plan.fact, *plan.originals)
+            await lock_financial_rows(
+                session,
+                user_id,
+                account_ids={fact.account_id for fact in facts},
+                category_ids=() if category_id is None else (category_id,),
+                transaction_ids={fact.id for fact in facts},
+            )
+            required = plan.effects.required_consents
+            if plan.digest != preview_digest or not set(required).issubset(
+                accepted_consents
+            ):
+                raise RefundChangeConflict
+
+            action_id = await _insert_transaction_action(
+                session,
+                user_id=user_id,
+                transaction_ids=(transaction_id,),
+                request_id=request_id,
+                action_type=action_type,
+                account_id=plan.fact.account_id,
+                parameters={
+                    "request": request,
+                    "effects": plan.effects.model_dump(mode="json"),
+                    "historical_original": plan.historical_original.model_dump(
+                        mode="json"
+                    )
+                    if plan.historical_original is not None
+                    else None,
+                },
+                consents=required,
+            )
+            state = await repository.write_refund(
+                plan.fact,
+                kind="unclassified" if isinstance(choice, UnlinkRefund) else "refund",
+                original_id=plan.effects.after.refund_of_transaction_id,
+                category_id=category_id,
+                action_id=action_id,
+            )
+            return _refund_change_result(plan.effects, state.revision)
+
+    try:
+        return await change_once()
+    except RetryableDatabaseError:
+        return await change_once()
+
+
+def _refund_choice_parameters(choice: RefundChoice) -> dict[str, JsonValue]:
+    return choice.model_dump(
+        mode="json", include={"operation", "original_transaction_id", "category_id"}
+    )
+
+
+def _refund_change_result(
+    effects: RefundChangeEffects, revision: int
+) -> RefundChangeResult:
+    return RefundChangeResult.model_validate(
+        effects.after.model_dump() | {"id": effects.id, "revision": revision}
+    )
+
+
+async def _prepare_refund_change(
+    session: AsyncSession,
+    repository: TransactionRepository,
+    user_id: UUID,
+    transaction_id: UUID,
+    choice: RefundChoice,
+) -> _RefundPlan:
+    fact = await repository.get_active_fact(transaction_id)
+    if fact is None:
+        raise RefundChangeNotFound
+    current = None
+    if fact.refund_of_transaction_id is not None:
+        current = await repository.get_active_fact(fact.refund_of_transaction_id)
+        if current is None:
+            raise RefundChangeNotFound
+    proposed = None
+    proposed_summary = None
+    historical = None
+    historical_summary = None
+    consents: list[RefundConsent] = []
+
+    if isinstance(choice, LinkRefund):
+        proposed = await repository.get_active_fact(choice.original_transaction_id)
+        if proposed is None:
+            raise RefundChangeNotFound
+        if (
+            proposed.id in (fact.id, fact.refund_of_transaction_id)
+            or proposed.kind not in ("income", "expense")
+            or (fact.amount > 0) == (proposed.amount > 0)
+            or fact.occurred_on < proposed.occurred_on
+        ):
+            raise RefundChangeConflict
+        proposed_summary = await _refund_original_summary(
+            repository, proposed, transaction_id
+        )
+        if abs(fact.amount) > proposed_summary.available_amount:
+            raise RefundChangeConflict
+        after = RefundClassification(
+            kind="refund",
+            refund_of_transaction_id=proposed.id,
+            category_id=proposed.category_id,
+            category_origin="inherited",
+        )
+        if fact.category_id is not None:
+            consents.append("clear_category")
+    elif isinstance(choice, ConfirmUnlinkedRefund):
+        if fact.kind != "unclassified":
+            raise RefundChangeConflict
+        if choice.category_id is not None:
+            try:
+                assignable = await is_category_assignable(
+                    session,
+                    user_id=user_id,
+                    category_id=choice.category_id,
+                    kind=refund_category_direction(fact.amount),
+                    for_update=False,
+                )
+            except CategoryNotFound:
+                raise RefundChangeNotFound from None
+            if not assignable:
+                raise RefundChangeConflict
+        historical_id = await repository.last_refund_original_id(transaction_id)
+        if historical_id is not None:
+            historical = await repository.get_active_fact(historical_id)
+        if historical is not None:
+            historical_summary = await _refund_original_summary(
+                repository, historical, transaction_id
+            )
+            if abs(fact.amount) > historical_summary.available_amount:
+                raise RefundChangeConflict
+        after = RefundClassification(
+            kind="refund",
+            category_id=choice.category_id,
+            category_origin="manual",
+            refund_warning="unverified_limit",
+        )
+        consents.extend(("unlinked_refund", "unverified_limit"))
+    else:
+        if fact.kind != "refund":
+            raise RefundChangeConflict
+        after = RefundClassification(kind="unclassified")
+
+    if after.kind == "refund" and (
+        fact.kind == "transfer"
+        or await repository.has_active_refunds(fact.id)
+        or await is_mixed_transfer_debit(
+            session, user_id=user_id, source_movement_id=fact.source_movement_id
+        )
+    ):
+        raise RefundChangeConflict
+
+    state = TransactionState.model_validate(fact, from_attributes=True)
+    before = RefundClassification(
+        kind=state.kind,
+        refund_of_transaction_id=state.refund_of_transaction_id,
+        category_id=current.category_id if current is not None else state.category_id,
+        category_origin="inherited" if current is not None else state.category_origin,
+        categorization_rule_id=state.categorization_rule_id,
+        refund_warning="unverified_limit"
+        if state.kind == "refund" and current is None
+        else None,
+    )
+    effects = RefundChangeEffects(
+        id=fact.id,
+        revision=fact.revision,
+        account_id=fact.account_id,
+        occurred_on=fact.occurred_on,
+        amount=fact.amount,
+        before=before,
+        after=after,
+        current_original=await _refund_original_summary(
+            repository, current, transaction_id
+        )
+        if current is not None
+        else None,
+        proposed_original=proposed_summary,
+        required_consents=consents,
+    )
+    digest = sha256(
+        canonical_financial_json(
+            {
+                "user_id": str(user_id),
+                "action_type": _REFUND_ACTIONS[choice.operation],
+                "plan_version": _PLAN_VERSION,
+                "schema_version": _SCHEMA_VERSION,
+                "choice": _refund_choice_parameters(choice),
+                "effects": effects.model_dump(mode="json"),
+                "historical_original": historical_summary.model_dump(mode="json")
+                if historical_summary is not None
+                else None,
+            }
+        )
+    ).hexdigest()
+    return _RefundPlan(
+        fact,
+        tuple(
+            original
+            for original in (current, proposed, historical)
+            if original is not None
+        ),
+        effects,
+        historical_summary,
+        digest,
+    )
+
+
+async def _refund_original_summary(
+    repository: TransactionRepository, original: Transaction, refund_id: UUID
+) -> RefundOriginal:
+    returned = await repository.total_other_active_refunds(
+        original.id, refund_id=refund_id
+    )
+    return RefundOriginal(
+        id=original.id,
+        revision=original.revision,
+        account_id=original.account_id,
+        occurred_on=original.occurred_on,
+        amount=original.amount,
+        available_amount=abs(original.amount) - returned,
     )

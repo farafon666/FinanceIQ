@@ -16,9 +16,15 @@ from financeiq.modules.auth.dependencies import (
     CurrentWriteSession,
 )
 from financeiq.modules.transactions import service
-from financeiq.modules.transactions.contracts import TransferSide
+from financeiq.modules.transactions.contracts import (
+    RefundChangePreview,
+    RefundChangeResult,
+    TransferSide,
+)
 from financeiq.modules.transactions.repository import TransactionFilters
 from financeiq.modules.transactions.schemas import (
+    RefundChangePreviewRequest,
+    RefundChangeRequest,
     TransactionCategoryRequest,
     TransactionCategoryResponse,
     TransactionKindRequest,
@@ -274,3 +280,65 @@ async def post_transfer_change(
     except service.TransferConfirmationConflict:
         raise HTTPException(status_code=409) from None
     return TransferChangeResponse.model_validate(result)
+
+
+_refund_change_path = "/{transaction_id}/refund-change"
+_refund_change_errors = _write_errors | {
+    409: {
+        "model": ErrorResponse,
+        "description": "Refund decision conflicts with the current state",
+    }
+}
+
+
+@router.post(
+    _refund_change_path + "/preview",
+    responses=_refund_change_errors,
+    openapi_extra=json_request_body(RefundChangePreviewRequest) | _write_headers,
+)
+async def post_refund_change_preview(
+    transaction_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> RefundChangePreview:
+    payload = (await read_json_model(request, RefundChangePreviewRequest)).root
+    try:
+        return await service.preview_refund_change(
+            session,
+            user_id=current.user_id,
+            transaction_id=transaction_id,
+            choice=payload,
+        )
+    except service.RefundChangeNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.RefundChangeConflict:
+        raise HTTPException(status_code=409) from None
+
+
+@router.post(
+    _refund_change_path,
+    responses=_refund_change_errors,
+    openapi_extra=json_request_body(RefundChangeRequest) | _write_headers,
+)
+async def post_refund_change(
+    transaction_id: UUID,
+    request: Request,
+    current: CurrentWriteSession,
+    session: DatabaseSession,
+) -> RefundChangeResult:
+    payload = (await read_json_model(request, RefundChangeRequest)).root
+    try:
+        return await service.change_refund(
+            session,
+            user_id=current.user_id,
+            transaction_id=transaction_id,
+            choice=payload,
+            request_id=payload.request_id,
+            preview_digest=payload.preview_digest,
+            accepted_consents=payload.accepted_consents(),
+        )
+    except service.RefundChangeNotFound:
+        raise HTTPException(status_code=404) from None
+    except service.RefundChangeConflict:
+        raise HTTPException(status_code=409) from None

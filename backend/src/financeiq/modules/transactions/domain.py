@@ -33,8 +33,12 @@ def manual_category_direction(
     if kind == "expense":
         return "expense"
     if kind == "refund" and not linked_refund:
-        return "expense" if amount > 0 else "income"
+        return refund_category_direction(amount)
     return None
+
+
+def refund_category_direction(amount: Decimal) -> CategoryKind:
+    return "expense" if amount > 0 else "income"
 
 
 def validate_imported_facts(

@@ -235,6 +235,8 @@ async def test_transaction_list_and_detail_are_scoped(
         "category_origin": "none",
         "categorization_rule_id": None,
         "revision": 1,
+        "refund_of_transaction_id": None,
+        "refund_warning": None,
     }
     assert response.json() == {"items": [expected], "next_cursor": None}
     assert (await client.get(TRANSACTIONS)).json() == response.json()
@@ -322,6 +324,8 @@ async def test_transaction_filters_use_the_refunds_effective_category(
         "category_origin": "inherited",
         "categorization_rule_id": None,
         "revision": 2,
+        "refund_of_transaction_id": str(original.facts[0]),
+        "refund_warning": None,
     }
     filtered = await client.get(
         TRANSACTIONS,
@@ -1741,6 +1745,377 @@ async def test_replacing_transfer_rolls_back_both_link_versions_on_audit_failure
         )
         assert links.all() == [None]
     assert (await change_transfer(client, outgoing, replace)).status_code == 200
+
+
+async def refund_preview(
+    client: httpx.AsyncClient, fact_id: UUID, choice: dict[str, object]
+) -> httpx.Response:
+    return await client.post(
+        f"{TRANSACTIONS}/{fact_id}/refund-change/preview",
+        headers=write_headers(client),
+        json=choice,
+    )
+
+
+async def refund_command(
+    client: httpx.AsyncClient,
+    fact_id: UUID,
+    choice: dict[str, object],
+    **consents: bool,
+) -> dict[str, object]:
+    preview = await refund_preview(client, fact_id, choice)
+    assert preview.status_code == 200, preview.json()
+    return (
+        choice
+        | consents
+        | {
+            "request_id": str(uuid4()),
+            "preview_digest": preview.json()["preview_digest"],
+        }
+    )
+
+
+async def submit_refund(
+    client: httpx.AsyncClient, fact_id: UUID, payload: dict[str, object]
+) -> httpx.Response:
+    return await client.post(
+        f"{TRANSACTIONS}/{fact_id}/refund-change",
+        headers=write_headers(client),
+        json=payload,
+    )
+
+
+async def test_linked_refunds_use_their_own_period_and_exact_limit(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    expense_category = await create_category(client, "expense")
+    income_category = await create_category(client, "income")
+    async with financial_engine.begin() as connection:
+        purchase = await book(connection, owner=owner, occurred_on="2026-01-31")
+        returns = await book(
+            connection,
+            ("30.00", "70.00", "0.01"),
+            owner=owner,
+            occurred_on="2026-02-01",
+        )
+        history = await confirmation(
+            connection, returns, start="2026-02-01", end="2026-02-01"
+        )
+        balance = await confirmation(
+            connection, returns, balance=True, start="2026-01-31"
+        )
+    async with financial_engine.begin() as connection:
+        await archive_account(connection, returns)
+    original = purchase.facts[0]
+    first, second, excess = returns.facts
+    assert (
+        await change_category(client, original, expense_category, 1)
+    ).status_code == 200
+    assert (await change_category(client, first, income_category, 1)).status_code == 200
+    assert (
+        await client.post(
+            f"{CATEGORIES}/{expense_category}/archive", headers=write_headers(client)
+        )
+    ).status_code == 200
+
+    choice: dict[str, object] = {
+        "operation": "link",
+        "original_transaction_id": str(original),
+    }
+    preview = await refund_preview(client, first, choice)
+    assert preview.status_code == 200
+    assert preview.headers["cache-control"] == "no-store"
+    assert preview.json()["proposed_original"]["available_amount"] == "100.00"
+    assert preview.json()["required_consents"] == ["clear_category"]
+    command = await refund_command(client, first, choice)
+    assert (await submit_refund(client, first, command)).status_code == 409
+    result = await submit_refund(client, first, command | {"clear_category": True})
+    assert result.status_code == 200
+    assert result.json() == {
+        "id": str(first),
+        "revision": 3,
+        "kind": "refund",
+        "refund_of_transaction_id": str(original),
+        "category_id": expense_category,
+        "category_origin": "inherited",
+        "categorization_rule_id": None,
+        "refund_warning": None,
+    }
+    limit = await refund_preview(client, second, choice)
+    assert limit.json()["proposed_original"]["available_amount"] == "70.00"
+    assert (
+        await submit_refund(
+            client, second, await refund_command(client, second, choice)
+        )
+    ).status_code == 200
+    assert (await refund_preview(client, excess, choice)).status_code == 409
+    assert (
+        await change_kind(client, original, "unclassified", 2, clear_category=True)
+    ).status_code == 409
+
+    january = await client.get(
+        TRANSACTIONS, params={"start_date": "2026-01-01", "end_date": "2026-02-01"}
+    )
+    assert [(item["id"], item["amount"]) for item in january.json()["items"]] == [
+        (str(original), "-100.00")
+    ]
+    february = await client.get(
+        TRANSACTIONS,
+        params={
+            "start_date": "2026-02-01",
+            "end_date": "2026-03-01",
+            "kind": "refund",
+            "account_id": str(returns.account),
+            "category_id": expense_category,
+        },
+    )
+    assert {item["id"]: item["amount"] for item in february.json()["items"]} == {
+        str(first): "30.00",
+        str(second): "70.00",
+    }
+    assert (await change_category(client, original, None, 2)).status_code == 200
+    assert (await client.get(f"{TRANSACTIONS}/{first}")).json()["category_id"] is None
+    assert (
+        await submit_refund(client, first, command | {"clear_category": True})
+    ).json() == result.json()
+    async with financial_engine.connect() as connection:
+        invariants = await connection.execute(
+            text(
+                "SELECT a.facts_version,h.revocation_action_id,b.revocation_action_id "
+                "FROM accounts a JOIN history_confirmations h ON h.account_id=a.id "
+                "JOIN balance_confirmations b ON b.account_id=a.id WHERE h.id=:history AND b.id=:balance"
+            ),
+            {"history": history, "balance": balance},
+        )
+        assert invariants.one() == (3, None, None)
+
+
+async def test_refund_replacement_unlink_and_historical_limit(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    income_category = await create_category(client, "income")
+    expense_category = await create_category(client, "expense")
+    async with financial_engine.begin() as connection:
+        credits = await book(connection, ("60.00", "25.00"), owner=owner)
+        debit = await book(connection, ("-20.00", "-10.00"), owner=owner)
+    first, second = credits.facts
+    refund, competing = debit.facts
+    link: dict[str, object] = {
+        "operation": "link",
+        "original_transaction_id": str(first),
+    }
+    initial = await submit_refund(
+        client, refund, await refund_command(client, refund, link)
+    )
+    assert initial.status_code == 200
+    replace = link | {"original_transaction_id": str(second)}
+    replaced = await submit_refund(
+        client, refund, await refund_command(client, refund, replace)
+    )
+    assert replaced.status_code == 200
+    assert replaced.json()["refund_of_transaction_id"] == str(second)
+    unlink: dict[str, object] = {"operation": "unlink"}
+    unlinked = await submit_refund(
+        client, refund, await refund_command(client, refund, unlink)
+    )
+    assert unlinked.status_code == 200
+    assert unlinked.json()["kind"] == "unclassified"
+    assert unlinked.json()["refund_of_transaction_id"] is None
+
+    confirm: dict[str, object] = {
+        "operation": "confirm_unlinked",
+        "category_id": income_category,
+    }
+    assert (
+        await refund_preview(
+            client, refund, confirm | {"category_id": expense_category}
+        )
+    ).status_code == 409
+    preview = await refund_preview(client, refund, confirm)
+    assert preview.json()["after"]["refund_warning"] == "unverified_limit"
+    assert preview.json()["required_consents"] == [
+        "unlinked_refund",
+        "unverified_limit",
+    ]
+    consent = {"unlinked_refund": True, "unverified_limit": True}
+    command = await refund_command(client, refund, confirm, **consent)
+    assert (
+        await submit_refund(client, refund, command | {"unverified_limit": False})
+    ).status_code == 422
+
+    competitor = await submit_refund(
+        client, competing, await refund_command(client, competing, replace)
+    )
+    assert competitor.status_code == 200
+    assert (await refund_preview(client, refund, confirm)).status_code == 409
+    assert (await submit_refund(client, refund, command)).status_code == 409
+    assert (
+        await submit_refund(
+            client, competing, await refund_command(client, competing, unlink)
+        )
+    ).status_code == 200
+    result = await submit_refund(client, refund, command)
+    assert result.status_code == 200
+    assert result.json()["category_origin"] == "manual"
+    assert (await client.get(f"{TRANSACTIONS}/{refund}")).json()[
+        "refund_warning"
+    ] == "unverified_limit"
+    async with financial_engine.connect() as connection:
+        evidence = await connection.execute(
+            text(
+                "SELECT a.action_type, a.details->'accepted_plan'->'consents', "
+                "i.before_state->>'kind', i.after_state->>'kind', "
+                "a.details->'accepted_plan'->'parameters'->'historical_original'->>'id' "
+                "FROM financial_actions a JOIN financial_action_transactions i ON i.action_id=a.id "
+                "WHERE a.request_id=:request_id"
+            ),
+            {"request_id": UUID(str(command["request_id"]))},
+        )
+        assert evidence.one() == (
+            "confirm_unlinked_refund",
+            list(consent),
+            "unclassified",
+            "refund",
+            str(second),
+        )
+    assert (
+        await submit_refund(
+            client, refund, await refund_command(client, refund, unlink)
+        )
+    ).status_code == 200
+    assert (await submit_refund(client, refund, command)).json() == result.json()
+    assert (
+        await submit_refund(client, refund, command | {"category_id": None})
+    ).status_code == 409
+    without_category = confirm | {"category_id": None}
+    assert (
+        await submit_refund(
+            client,
+            refund,
+            await refund_command(client, refund, without_category, **consent),
+        )
+    ).json()["category_origin"] == "manual"
+
+
+async def test_refund_scope_stale_plan_and_concurrent_limit(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    foreign_owner = UUID((await other.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        purchase = await book(connection, owner=owner)
+        returns = await book(connection, ("60.00", "60.00"), owner=owner)
+        future = await book(connection, owner=owner, occurred_on="2026-10-02")
+        foreign = await book(connection, owner=foreign_owner)
+        cancelled = await book(connection, owner=owner)
+    async with financial_engine.begin() as connection:
+        await cancel(connection, cancelled)
+    first, second = returns.facts
+    original = purchase.facts[0]
+    choice: dict[str, object] = {
+        "operation": "link",
+        "original_transaction_id": str(original),
+    }
+    missing = await refund_preview(
+        client, first, choice | {"original_transaction_id": str(uuid4())}
+    )
+    assert missing.status_code == 404
+    for candidate in (foreign.facts[0], cancelled.facts[0]):
+        assert (
+            await refund_preview(
+                client, first, choice | {"original_transaction_id": str(candidate)}
+            )
+        ).json() == missing.json()
+    assert (await refund_preview(other, first, choice)).json() == missing.json()
+    for candidate in (first, second, future.facts[0]):
+        assert (
+            await refund_preview(
+                client, first, choice | {"original_transaction_id": str(candidate)}
+            )
+        ).status_code == 409
+    denied = await client.post(
+        f"{TRANSACTIONS}/{first}/refund-change/preview",
+        headers={"Origin": ORIGIN},
+        json=choice,
+    )
+    assert denied.status_code == 403
+    stale = await refund_command(client, first, choice)
+    category = await create_category(client, "expense")
+    assert (await change_category(client, original, category, 1)).status_code == 200
+    assert (await submit_refund(client, first, stale)).status_code == 409
+    commands = [
+        await refund_command(client, fact_id, choice) for fact_id in returns.facts
+    ]
+    responses = await asyncio.gather(
+        submit_refund(client, first, commands[0]),
+        submit_refund(client, second, commands[1]),
+    )
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    winner = next(
+        response.json()["id"] for response in responses if response.status_code == 200
+    )
+    assert (
+        await refund_preview(
+            client, original, choice | {"original_transaction_id": winner}
+        )
+    ).status_code == 409
+    page = await client.get(TRANSACTIONS, params={"kind": "refund"})
+    assert [item["id"] for item in page.json()["items"]] == [winner]
+
+
+async def test_refund_late_failure_rolls_back_the_link_and_audit(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        value = await book(connection, ("-100.00", "30.00"), owner=owner)
+        original, refund = value.facts
+        before = await snapshot(connection, refund)
+    choice: dict[str, object] = {
+        "operation": "link",
+        "original_transaction_id": str(original),
+    }
+    payload = await refund_command(client, refund, choice)
+    record_change = TransactionRepository._record_change
+    flushed: list[UUID] = []
+
+    async def write_bad_audit(
+        self: TransactionRepository,
+        fact: Transaction,
+        before_state: TransactionState,
+        *,
+        action_id: UUID,
+    ) -> TransactionState:
+        invalid = before_state.model_copy(update={"revision": 99})
+        result = await record_change(self, fact, invalid, action_id=action_id)
+        flushed.append(fact.id)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TransactionRepository, "_record_change", write_bad_audit)
+        assert (await submit_refund(client, refund, payload)).status_code == 500
+    assert flushed == [refund]
+    async with financial_engine.connect() as connection:
+        assert await snapshot(connection, refund) == before
+        assert (
+            await connection.scalar(
+                text("SELECT id FROM financial_actions WHERE request_id=:request_id"),
+                {"request_id": UUID(str(payload["request_id"]))},
+            )
+            is None
+        )
+    assert (await submit_refund(client, refund, payload)).status_code == 200
 
 
 async def test_transaction_cursor_continues_ties_and_binds_scope(

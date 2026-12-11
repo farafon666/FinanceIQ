@@ -243,6 +243,8 @@ async def test_committed_facts_preserve_provenance_audit_and_api_fields(
             "category_origin": "none",
             "categorization_rule_id": None,
             "revision": 1,
+            "refund_of_transaction_id": None,
+            "refund_warning": None,
         }
         for fact in facts
     }

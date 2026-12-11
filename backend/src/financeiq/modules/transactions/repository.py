@@ -4,9 +4,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import Select, and_, case, or_, select, tuple_
+from sqlalchemy import BigInteger, Select, and_, case, cast, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -38,6 +39,13 @@ class TransactionView:
     category_origin: str
     categorization_rule_id: UUID | None
     revision: int
+    refund_of_transaction_id: UUID | None
+
+    @property
+    def refund_warning(self) -> Literal["unverified_limit"] | None:
+        if self.kind == "refund" and self.refund_of_transaction_id is None:
+            return "unverified_limit"
+        return None
 
 
 @dataclass(frozen=True)
@@ -144,6 +152,34 @@ class TransactionRepository:
         )
         return bool(await self._session.scalar(select(refunds.exists())))
 
+    async def total_other_active_refunds(
+        self, original_id: UUID, *, refund_id: UUID
+    ) -> Decimal:
+        statement = select(func.sum(func.abs(Transaction.amount))).where(
+            Transaction.user_id == self._user_id,
+            Transaction.refund_of_transaction_id == original_id,
+            Transaction.cancelled_by_id.is_(None),
+            Transaction.id != refund_id,
+        )
+        total: Decimal | None = await self._session.scalar(statement)
+        return total if total is not None else Decimal("0.00")
+
+    async def last_refund_original_id(self, refund_id: UUID) -> UUID | None:
+        after = FinancialActionTransaction.after_state
+        original_id = after["refund_of_transaction_id"].as_string()
+        statement = (
+            select(original_id)
+            .where(
+                FinancialActionTransaction.user_id == self._user_id,
+                FinancialActionTransaction.transaction_id == refund_id,
+                original_id.is_not(None),
+            )
+            .order_by(cast(after["revision"].as_string(), BigInteger).desc())
+            .limit(1)
+        )
+        value = await self._session.scalar(statement)
+        return UUID(value) if value is not None else None
+
     async def get_active_transfer_link(
         self, transaction_id: UUID
     ) -> TransferLink | None:
@@ -185,6 +221,26 @@ class TransactionRepository:
             fact.category_id = None
             fact.category_origin = "none"
             fact.categorization_rule_id = None
+        return await self._record_change(fact, before, action_id=action_id)
+
+    async def write_refund(
+        self,
+        fact: Transaction,
+        *,
+        kind: Literal["refund", "unclassified"],
+        original_id: UUID | None,
+        category_id: UUID | None,
+        action_id: UUID,
+    ) -> TransactionState:
+        before = TransactionState.model_validate(fact, from_attributes=True)
+        fact.kind = kind
+        fact.refund_of_transaction_id = original_id
+        fact.refund_action_id = action_id if kind == "refund" else None
+        fact.category_id = category_id
+        fact.category_origin = (
+            "manual" if kind == "refund" and original_id is None else "none"
+        )
+        fact.categorization_rule_id = None
         return await self._record_change(fact, before, action_id=action_id)
 
     async def write_transfer(
@@ -240,7 +296,19 @@ class TransactionRepository:
     def _active_transactions(
         self,
     ) -> Select[
-        tuple[UUID, UUID, date, Decimal, str, str, UUID | None, str, UUID | None, int]
+        tuple[
+            UUID,
+            UUID,
+            date,
+            Decimal,
+            str,
+            str,
+            UUID | None,
+            str,
+            UUID | None,
+            int,
+            UUID | None,
+        ]
     ]:
         return (
             select(
@@ -259,6 +327,7 @@ class TransactionRepository:
                     else_=None,
                 ),
                 Transaction.revision,
+                Transaction.refund_of_transaction_id,
             )
             .outerjoin(
                 _original,

@@ -69,11 +69,16 @@ async def get_category(
 
 
 async def is_category_assignable(
-    session: AsyncSession, *, user_id: UUID, category_id: UUID, kind: CategoryKind
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    category_id: UUID,
+    kind: CategoryKind,
+    for_update: bool = True,
 ) -> bool:
-    """Check a category within the caller's locked financial transaction."""
+    """Check an assignment in the caller's write transaction or preview snapshot."""
     category = await CategoryRepository(session, user_id=user_id).get_category(
-        category_id, for_update=True
+        category_id, for_update=for_update
     )
     if category is None:
         raise CategoryNotFound

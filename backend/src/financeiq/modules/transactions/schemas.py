@@ -17,10 +17,16 @@ from pydantic import (
 from financeiq.api.scalars import CalendarDate, MoneyAmount
 from financeiq.modules.transactions.contracts import (
     BasicTransactionKind,
+    ConfirmUnlinkedRefund,
+    LinkRefund,
+    RefundChoice,
+    RefundConsent,
+    RefundWarning,
     TransferChangeConsent,
     TransferChangedSide,
     TransferChangeItem,
     TransferSide,
+    UnlinkRefund,
 )
 from financeiq.shared.financial_evidence import TransactionKind
 
@@ -152,21 +158,21 @@ class TransferChangePreviewRequest(
     pass
 
 
-TransferPreviewDigest = Annotated[
+PreviewDigest = Annotated[
     str, Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
 ]
 
 
 class TransferReplaceRequest(TransferReplacePreview):
     request_id: UUID
-    preview_digest: TransferPreviewDigest
+    preview_digest: PreviewDigest
     own_accounts: OwnAccountsConsent
     clear_categories: bool = Field(default=False, strict=True)
 
 
 class TransferUnlinkRequest(TransferUnlinkPreview):
     request_id: UUID
-    preview_digest: TransferPreviewDigest
+    preview_digest: PreviewDigest
 
 
 class TransferChangeRequest(
@@ -188,7 +194,7 @@ class TransferChangePreviewResponse(BaseModel):
     proposed_incoming_id: UUID | None
     affected: list[TransferChangeItem]
     required_consents: list[TransferChangeConsent]
-    preview_digest: TransferPreviewDigest
+    preview_digest: PreviewDigest
 
 
 class TransferChangeResponse(BaseModel):
@@ -199,12 +205,67 @@ class TransferChangeResponse(BaseModel):
     affected: list[TransferChangedSide]
 
 
+class RefundChangePreviewRequest(RootModel[RefundChoice]):
+    pass
+
+
+class LinkRefundRequest(LinkRefund):
+    request_id: UUID
+    preview_digest: PreviewDigest
+    clear_category: bool = Field(default=False, strict=True)
+
+    def accepted_consents(self) -> tuple[RefundConsent, ...]:
+        return ("clear_category",) if self.clear_category else ()
+
+
+class UnlinkRefundRequest(UnlinkRefund):
+    request_id: UUID
+    preview_digest: PreviewDigest
+
+    def accepted_consents(self) -> tuple[RefundConsent, ...]:
+        return ()
+
+
+def _require_refund_consent(value: object) -> Literal[True]:
+    if value is not True:
+        raise ValueError("Confirm the unlinked refund decision and warning explicitly.")
+    return value
+
+
+RefundAcknowledgement = Annotated[
+    Literal[True], BeforeValidator(_require_refund_consent)
+]
+
+
+class ConfirmUnlinkedRefundRequest(ConfirmUnlinkedRefund):
+    request_id: UUID
+    preview_digest: PreviewDigest
+    unlinked_refund: RefundAcknowledgement
+    unverified_limit: RefundAcknowledgement
+
+    def accepted_consents(self) -> tuple[RefundConsent, ...]:
+        return ("unlinked_refund", "unverified_limit")
+
+
+class RefundChangeRequest(
+    RootModel[
+        Annotated[
+            LinkRefundRequest | UnlinkRefundRequest | ConfirmUnlinkedRefundRequest,
+            Field(discriminator="operation"),
+        ]
+    ]
+):
+    pass
+
+
 class TransactionResponse(TransactionCategoryResponse):
     account_id: UUID
     occurred_on: date
     amount: MoneyAmount
     description: str
     kind: TransactionKind
+    refund_of_transaction_id: UUID | None
+    refund_warning: RefundWarning | None
 
 
 class TransactionListResponse(BaseModel):
