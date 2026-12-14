@@ -15,8 +15,12 @@ from financeiq.db.financial_actions import FinancialActionTransaction
 from financeiq.db.session import create_session_factory
 from financeiq.main import create_app
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
+from financeiq.modules.transactions.contracts import TransferSide
 from financeiq.modules.transactions.models import Transaction
 from financeiq.modules.transactions.repository import TransactionRepository
+from financeiq.modules.transactions.service import (
+    confirm_transfer as confirm_transfer_in_session,
+)
 from financeiq.modules.transactions.service import (
     set_transaction_category,
     set_transaction_kind,
@@ -516,8 +520,13 @@ async def test_rule_assignment_becomes_manual_only_for_active_category(
     assert original["categorization_rule_id"] == rule.json()["id"]
     manual = await change_category(client, first, category, 2)
     assert manual.status_code == 200
-    assert manual.json()["category_origin"] == "manual"
-    assert manual.json()["categorization_rule_id"] is None
+    assert manual.json() == {
+        "id": str(first),
+        "category_id": category,
+        "category_origin": "manual",
+        "categorization_rule_id": None,
+        "revision": 3,
+    }
 
     archived = await client.post(
         f"{CATEGORIES}/{category}/archive", headers=write_headers(client)
@@ -531,6 +540,7 @@ async def test_rule_assignment_becomes_manual_only_for_active_category(
     assert (await client.get(f"{TRANSACTIONS}/{second}")).json()[
         "category_origin"
     ] == "rule"
+    decisions = {first: manual.json()}
     for fact, revision in ((second, 2), (empty, 1)):
         cleared = await change_category(client, fact, None, revision)
         assert cleared.status_code == 200
@@ -541,6 +551,21 @@ async def test_rule_assignment_becomes_manual_only_for_active_category(
             "categorization_rule_id": None,
             "revision": revision + 1,
         }
+        decisions[fact] = cleared.json()
+
+    replacement = await create_category(client, "income")
+    edited = await client.patch(
+        rule.headers["location"],
+        headers=write_headers(client),
+        json={"category_id": replacement, "is_active": True},
+    )
+    assert edited.status_code == 200
+    assert edited.json()["category_id"] == replacement
+    assert edited.json()["is_active"] is True
+    for fact, decision in decisions.items():
+        read = await client.get(f"{TRANSACTIONS}/{fact}")
+        assert read.status_code == 200
+        assert {field: read.json()[field] for field in decision} == decision
 
 
 async def test_category_write_validates_owners_direction_and_kind(
@@ -686,7 +711,7 @@ async def test_category_archive_and_assignment_observe_commit_order(
                         headers=write_headers(client),
                     )
                 )
-            await wait_for_category_writer(holder, pending)
+            await wait_for_blocked_writer(holder, pending)
         response = await asyncio.wait_for(pending, timeout=5)
         assert response.status_code == (409 if archive_first else 200)
     finally:
@@ -699,7 +724,7 @@ async def test_category_archive_and_assignment_observe_commit_order(
     assert written_view["revision"] == (1 if archive_first else 2)
 
 
-async def wait_for_category_writer(
+async def wait_for_blocked_writer(
     holder: AsyncConnection, pending: asyncio.Task[httpx.Response]
 ) -> None:
     async with asyncio.timeout(5):
@@ -1149,13 +1174,14 @@ async def test_confirm_transfer_pair_on_different_dates_and_clear_category(
     owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
     category_id = await create_category(client, "income")
     async with financial_engine.begin() as connection:
-        outgoing = await book(connection, ("-100.10",), owner=owner)
+        outgoing = await book(connection, ("-100.10", "-3.00"), owner=owner)
         incoming = await book(
             connection, ("100.10",), owner=owner, occurred_on="2026-10-02"
         )
         history = await confirmation(connection, outgoing)
         balance = await confirmation(connection, outgoing, balance=True)
-        out_id, in_id = outgoing.facts[0], incoming.facts[0]
+        out_id, fee_id = outgoing.facts
+        in_id = incoming.facts[0]
     assigned = await change_category(client, in_id, category_id, 1)
     assert assigned.status_code == 200
     async with financial_engine.begin() as connection:
@@ -1199,6 +1225,16 @@ async def test_confirm_transfer_pair_on_different_dates_and_clear_category(
             "categorization_rule_id": None,
             "revision": revision,
         }
+    for kind, expected in (
+        ("transfer", [(str(in_id), "100.10"), (str(out_id), "-100.10")]),
+        ("expense", [(str(fee_id), "-3.00")]),
+        ("income", []),
+    ):
+        page = await client.get(TRANSACTIONS, params={"kind": kind})
+        assert page.status_code == 200
+        assert [
+            (item["id"], item["amount"]) for item in page.json()["items"]
+        ] == expected
     async with financial_engine.connect() as connection:
         rows = await connection.execute(
             text(
@@ -1218,8 +1254,99 @@ async def test_confirm_transfer_pair_on_different_dates_and_clear_category(
             ),
             {"history": history, "balance": balance},
         )
-        assert invariants.one() == (1, None, None)
-        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 2
+        assert invariants.one() == (2, None, None)
+        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 3
+
+
+@pytest.mark.parametrize("category_first", [True, False])
+async def test_manual_category_and_transfer_confirmation_observe_commit_order(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    category_first: bool,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    category = await create_category(client, "expense")
+    async with financial_engine.begin() as connection:
+        outgoing = await book(connection, ("-100.00",), owner=owner)
+        incoming = await book(connection, ("100.00",), owner=owner)
+    out_id, in_id = outgoing.facts[0], incoming.facts[0]
+    category_request, transfer_request = uuid4(), uuid4()
+
+    pending = None
+    try:
+        async with financial_engine.begin() as holder:
+            async with AsyncSession(
+                bind=holder, autobegin=False, expire_on_commit=False
+            ) as session:
+                if category_first:
+                    await set_transaction_category(
+                        session,
+                        user_id=owner,
+                        transaction_id=out_id,
+                        category_id=UUID(category),
+                        expected_revision=1,
+                        request_id=category_request,
+                    )
+                    pending = asyncio.create_task(
+                        confirm_transfer(
+                            client,
+                            out_id,
+                            counterpart=(in_id, 1),
+                            clear_categories=True,
+                            request_id=transfer_request,
+                        )
+                    )
+                else:
+                    await confirm_transfer_in_session(
+                        session,
+                        user_id=owner,
+                        primary=TransferSide(out_id, 1),
+                        counterpart=TransferSide(in_id, 1),
+                        own_accounts=True,
+                        request_id=transfer_request,
+                    )
+                    pending = asyncio.create_task(
+                        change_category(client, out_id, category, 1, category_request)
+                    )
+            await wait_for_blocked_writer(holder, pending)
+        rejected = await asyncio.wait_for(pending, timeout=5)
+        assert rejected.status_code == 409
+        assert rejected.json()["error"]["code"] == "conflict"
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+    debit = (await client.get(f"{TRANSACTIONS}/{out_id}")).json()
+    credit = (await client.get(f"{TRANSACTIONS}/{in_id}")).json()
+    assert debit["revision"] == 2
+    assert debit["kind"] == ("expense" if category_first else "transfer")
+    assert debit["category_id"] == (category if category_first else None)
+    assert debit["category_origin"] == ("manual" if category_first else "none")
+    assert credit["revision"] == (1 if category_first else 2)
+    assert credit["kind"] == ("income" if category_first else "transfer")
+    async with financial_engine.connect() as connection:
+        links = await connection.execute(
+            text(
+                "SELECT outgoing_transaction_id, incoming_transaction_id "
+                "FROM transfer_links WHERE ended_by_action_id IS NULL"
+            )
+        )
+        assert links.tuples().all() == ([] if category_first else [(out_id, in_id)])
+        actions = await connection.execute(
+            text(
+                "SELECT request_id, action_type FROM financial_actions "
+                "WHERE request_id IN (:category, :transfer)"
+            ),
+            {"category": category_request, "transfer": transfer_request},
+        )
+        expected = (
+            (category_request, "set_category")
+            if category_first
+            else (transfer_request, "confirm_transfer")
+        )
+        assert actions.tuples().all() == [expected]
 
 
 async def test_transfer_confirmation_rejects_invalid_sides(
@@ -1862,22 +1989,38 @@ async def test_linked_refunds_use_their_own_period_and_exact_limit(
     assert [(item["id"], item["amount"]) for item in january.json()["items"]] == [
         (str(original), "-100.00")
     ]
-    february = await client.get(
-        TRANSACTIONS,
-        params={
-            "start_date": "2026-02-01",
-            "end_date": "2026-03-01",
-            "kind": "refund",
-            "account_id": str(returns.account),
-            "category_id": expense_category,
-        },
-    )
-    assert {item["id"]: item["amount"] for item in february.json()["items"]} == {
-        str(first): "30.00",
-        str(second): "70.00",
+    filters = {
+        "start_date": "2026-02-01",
+        "end_date": "2026-03-01",
+        "kind": "refund",
+        "account_id": str(returns.account),
+        "category_id": expense_category,
+        "limit": "1",
     }
+    february = await client.get(TRANSACTIONS, params=filters)
+    assert february.status_code == 200
+    cursor = february.json()["next_cursor"]
+    assert isinstance(cursor, str) and cursor
+    continuation = filters | {"cursor": cursor}
+    last = await client.get(TRANSACTIONS, params=continuation)
+    assert last.status_code == 200
+    assert last.json()["next_cursor"] is None
+    amounts = {first: "30.00", second: "70.00"}
+    for page, fact in zip((february, last), sorted(amounts, reverse=True), strict=True):
+        assert [(item["id"], item["amount"]) for item in page.json()["items"]] == [
+            (str(fact), amounts[fact])
+        ]
+    income = await client.get(
+        TRANSACTIONS, params={"account_id": str(returns.account), "kind": "income"}
+    )
+    assert income.status_code == 200
+    assert [item["id"] for item in income.json()["items"]] == [str(excess)]
+
     assert (await change_category(client, original, None, 2)).status_code == 200
     assert (await client.get(f"{TRANSACTIONS}/{first}")).json()["category_id"] is None
+    after_clear = await client.get(TRANSACTIONS, params=continuation)
+    assert after_clear.status_code == 200
+    assert after_clear.json() == {"items": [], "next_cursor": None}
     assert (
         await submit_refund(client, first, command | {"clear_category": True})
     ).json() == result.json()
@@ -2003,38 +2146,95 @@ async def test_refund_replacement_unlink_and_historical_limit(
     ).json()["category_origin"] == "manual"
 
 
-async def test_refund_scope_stale_plan_and_concurrent_limit(
+async def test_refund_preview_and_confirmation_hide_inaccessible_ids(
     transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
     financial_engine: AsyncEngine,
 ) -> None:
     client, other = transaction_clients
     owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
     foreign_owner = UUID((await other.get(f"{AUTH}/me")).json()["id"])
+    category = await create_category(client, "expense")
+    foreign_category = await create_category(other, "expense")
+    async with financial_engine.begin() as connection:
+        own = await book(connection, ("-100.00", "30.00"), owner=owner)
+        foreign = await book(connection, ("-100.00", "30.00"), owner=foreign_owner)
+        cancelled = await book(connection, ("-100.00", "30.00"), owner=owner)
+        original, refund = own.facts
+        await classify(connection, own, refund)
+    async with financial_engine.begin() as connection:
+        await cancel(connection, cancelled)
+        facts = own.facts + foreign.facts + cancelled.facts
+        before = {fact: await snapshot(connection, fact) for fact in facts}
+
+    link: dict[str, object] = {
+        "operation": "link",
+        "original_transaction_id": str(original),
+    }
+    unlinked: dict[str, object] = {
+        "operation": "confirm_unlinked",
+        "category_id": category,
+    }
+    link_command = await refund_command(client, refund, link)
+    unlinked_command = await refund_command(
+        client, refund, unlinked, unlinked_refund=True, unverified_limit=True
+    )
+    missing = await refund_preview(client, uuid4(), link)
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+    for field, inaccessible_ids in (
+        (None, (foreign.facts[1], cancelled.facts[1], uuid4())),
+        ("original_transaction_id", (foreign.facts[0], cancelled.facts[0], uuid4())),
+        ("category_id", (UUID(foreign_category), uuid4())),
+    ):
+        choice, command = (
+            (unlinked, unlinked_command)
+            if field == "category_id"
+            else (link, link_command)
+        )
+        for inaccessible_id in inaccessible_ids:
+            target = inaccessible_id if field is None else refund
+            changes = {} if field is None else {field: str(inaccessible_id)}
+            for response in (
+                await refund_preview(client, target, choice | changes),
+                await submit_refund(client, target, command | changes),
+            ):
+                assert response.status_code == 404
+                assert response.json() == missing.json()
+                assert response.headers["cache-control"] == "no-store"
+
+    async with financial_engine.connect() as connection:
+        assert {fact: await snapshot(connection, fact) for fact in facts} == before
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT count(*) FROM financial_actions "
+                    "WHERE request_id IN (:link, :unlinked)"
+                ),
+                {
+                    "link": UUID(str(link_command["request_id"])),
+                    "unlinked": UUID(str(unlinked_command["request_id"])),
+                },
+            )
+            == 0
+        )
+
+
+async def test_refund_rejects_stale_plan_and_concurrent_limit(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
     async with financial_engine.begin() as connection:
         purchase = await book(connection, owner=owner)
         returns = await book(connection, ("60.00", "60.00"), owner=owner)
         future = await book(connection, owner=owner, occurred_on="2026-10-02")
-        foreign = await book(connection, owner=foreign_owner)
-        cancelled = await book(connection, owner=owner)
-    async with financial_engine.begin() as connection:
-        await cancel(connection, cancelled)
     first, second = returns.facts
     original = purchase.facts[0]
     choice: dict[str, object] = {
         "operation": "link",
         "original_transaction_id": str(original),
     }
-    missing = await refund_preview(
-        client, first, choice | {"original_transaction_id": str(uuid4())}
-    )
-    assert missing.status_code == 404
-    for candidate in (foreign.facts[0], cancelled.facts[0]):
-        assert (
-            await refund_preview(
-                client, first, choice | {"original_transaction_id": str(candidate)}
-            )
-        ).json() == missing.json()
-    assert (await refund_preview(other, first, choice)).json() == missing.json()
     for candidate in (first, second, future.facts[0]):
         assert (
             await refund_preview(
