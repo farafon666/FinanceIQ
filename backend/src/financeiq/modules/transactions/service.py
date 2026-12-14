@@ -20,7 +20,6 @@ from financeiq.modules.categories.service import (
     is_category_assignable,
 )
 from financeiq.modules.imports.queries import (
-    ImportInsert,
     get_import_inserts,
     is_mixed_transfer_debit,
 )
@@ -234,16 +233,20 @@ async def create_imported_facts(
         movement_ids={fact.source_movement_id for fact in facts},
     )
     for fact in facts:
-        if movements.get(fact.source_movement_id) != ImportInsert(
-            transaction_id=fact.id,
-            account_id=fact.account_id,
-            occurred_on=fact.occurred_on,
-            amount=fact.amount,
-            source_comment=fact.description,
+        movement = movements.get(fact.source_movement_id)
+        if (
+            movement is None
+            or movement.transaction_id != fact.id
+            or movement.account_id != fact.account_id
+            or movement.occurred_on != fact.occurred_on
+            or movement.amount != fact.amount
+            or movement.source_comment != fact.description
         ):
             raise InvalidImportedFact(
                 "The fact does not match its prepared import insert."
             )
+        if movement.mixed_transfer_debit and fact.kind != "unclassified":
+            raise InvalidImportedFact("A mixed transfer debit must be unclassified.")
 
     repository = TransactionRepository(session, user_id=user_id)
     await repository.insert_imported_facts(action_id=action_id, facts=facts)

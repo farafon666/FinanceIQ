@@ -53,13 +53,16 @@ async def prepare_acceptance(
     value: Book,
     facts: tuple[NewImportedFact, ...],
     *,
+    source_row_count: int | None = None,
     wrong_final_state: bool = False,
 ) -> None:
+    if source_row_count is None:
+        source_row_count = len(facts)
     await lock_financial_owner(session, value.owner)
     await lock_financial_rows(
         session,
         value.owner,
-        account_ids=[value.account],
+        account_ids={fact.account_id for fact in facts},
         batch_ids=[value.batch],
         attempt_ids=[value.attempt],
     )
@@ -102,7 +105,7 @@ async def prepare_acceptance(
         },
         result={
             "movements": movements,
-            "source_row_count": len(facts),
+            "source_row_count": source_row_count,
             "movement_count": len(facts),
             "transaction_ids": [str(fact.id) for fact in facts],
             "classifications": states,
@@ -120,12 +123,13 @@ async def prepare_acceptance(
         text(
             "UPDATE import_attempts SET status='preview',excel_date_system='1900',"
             "preview_digest=:digest,preview_plan=CAST(:plan AS jsonb),"
-            "source_row_count=:count,movement_count=:count WHERE id=:attempt"
+            "source_row_count=:rows,movement_count=:count WHERE id=:attempt"
         ),
         {
             "attempt": value.attempt,
             "digest": b"e" * 32,
             "plan": json.dumps(details["accepted_plan"]),
+            "rows": source_row_count,
             "count": len(facts),
         },
     )
@@ -283,6 +287,128 @@ async def test_committed_facts_preserve_provenance_audit_and_api_fields(
     paths = (await client.get("/api/v1/openapi.json")).json()["paths"]
     assert set(paths[TRANSACTIONS]) == {"get"}
     assert set(paths[f"{TRANSACTIONS}/{{transaction_id}}"]) == {"get"}
+
+
+async def test_import_mixed_transfer_debit_requires_unclassified(
+    financial_engine: AsyncEngine,
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    amounts = ("-1010.00", "1000.00")
+    fee_amounts = ("-10.00",)
+    async with financial_engine.begin() as connection:
+        value = await book(
+            connection,
+            amounts,
+            owner=owner,
+            accept=False,
+            occurred_on=DAY.isoformat(),
+            transfer_row=True,
+        )
+        incoming_account = await connection.scalar(
+            text("SELECT account_id FROM import_movements WHERE id=:id"),
+            {"id": value.movements[1]},
+        )
+        assert isinstance(incoming_account, UUID)
+        history = await confirmation(
+            connection, value, start=DAY.isoformat(), end=DAY.isoformat()
+        )
+        fee = await book(
+            connection,
+            fee_amounts,
+            owner=owner,
+            account=value.account,
+            accept=False,
+            occurred_on=DAY.isoformat(),
+        )
+
+    debit, credit = new_facts(value, amounts)
+    credit = replace(credit, account_id=incoming_account)
+    factory = create_session_factory(financial_engine)
+    with pytest.raises(InvalidImportedFact, match="mixed transfer debit"):
+        async with factory() as session, transaction(session):
+            rejected = (replace(debit, kind="expense"), credit)
+            await prepare_acceptance(session, value, rejected, source_row_count=1)
+            await create_imported_facts(
+                session,
+                user_id=owner,
+                attempt_id=value.attempt,
+                action_id=value.action,
+                facts=rejected,
+            )
+            await accept(session, value)
+
+    async with financial_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 0
+        assert (
+            await connection.scalar(
+                text("SELECT count(*) FROM financial_actions WHERE id=:id"),
+                {"id": value.action},
+            )
+            == 0
+        )
+        assert (
+            await connection.scalar(
+                text("SELECT count(*) FROM financial_action_transactions")
+            )
+            == 0
+        )
+        versions = await connection.scalars(
+            text(
+                "SELECT facts_version FROM accounts WHERE id IN (:outgoing,:incoming)"
+            ),
+            {"outgoing": value.account, "incoming": incoming_account},
+        )
+        assert versions.all() == [0, 0]
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT revocation_action_id FROM history_confirmations WHERE id=:id"
+                ),
+                {"id": history},
+            )
+            is None
+        )
+
+    (fee_fact,) = new_facts(fee, fee_amounts)
+    for prepared_book, facts in (
+        (value, (debit, credit)),
+        (fee, (replace(fee_fact, kind="expense"),)),
+    ):
+        async with factory() as session, transaction(session):
+            await prepare_acceptance(session, prepared_book, facts, source_row_count=1)
+            assert (
+                await create_imported_facts(
+                    session,
+                    user_id=owner,
+                    attempt_id=prepared_book.attempt,
+                    action_id=prepared_book.action,
+                    facts=facts,
+                )
+                == prepared_book.facts
+            )
+            await accept(session, prepared_book)
+
+    async with financial_engine.connect() as connection:
+        row = (
+            await connection.execute(
+                text(
+                    "SELECT t.amount,t.kind,a.after_state->>'kind' "
+                    "FROM transactions t JOIN financial_action_transactions a "
+                    "ON a.transaction_id=t.id AND a.action_id=t.last_action_id "
+                    "WHERE t.id=:id"
+                ),
+                {"id": debit.id},
+            )
+        ).one()
+        assert row == (Decimal("-1010.00"), "unclassified", "unclassified")
+
+    response = await client.get(TRANSACTIONS, params={"kind": "expense"})
+    assert response.status_code == 200
+    assert [(item["id"], item["amount"]) for item in response.json()["items"]] == [
+        (str(fee_fact.id), "-10.00")
+    ]
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,7 @@ from uuid import UUID
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.selectable import Exists
 
 from financeiq.modules.imports.models import ImportAttempt, ImportMovement
 
@@ -20,6 +21,26 @@ class ImportInsert:
     occurred_on: date | None
     amount: Decimal | None
     source_comment: str | None
+    mixed_transfer_debit: bool
+
+
+def _mixed_transfer_debit_exists() -> Exists:
+    """Find the incoming movement of the same source row, whatever its decision."""
+    outgoing = ImportMovement
+    incoming = aliased(ImportMovement)
+    return (
+        select(incoming.id)
+        .where(
+            outgoing.side == "outgoing",
+            incoming.side == "incoming",
+            incoming.user_id == outgoing.user_id,
+            incoming.attempt_id == outgoing.attempt_id,
+            incoming.row_id == outgoing.row_id,
+            outgoing.amount != -incoming.amount,
+        )
+        .correlate(outgoing)
+        .exists()
+    )
 
 
 async def get_import_inserts(
@@ -39,6 +60,7 @@ async def get_import_inserts(
             movement.occurred_on,
             movement.amount,
             movement.source_comment,
+            _mixed_transfer_debit_exists(),
         )
         .join(
             attempt,
@@ -56,8 +78,8 @@ async def get_import_inserts(
     )
     rows = (await session.execute(statement)).tuples()
     return {
-        movement_id: ImportInsert(result_id, account_id, day, amount, comment)
-        for movement_id, result_id, account_id, day, amount, comment in rows
+        movement_id: ImportInsert(result_id, account_id, day, amount, comment, mixed)
+        for movement_id, result_id, account_id, day, amount, comment, mixed in rows
     }
 
 
@@ -65,24 +87,12 @@ async def is_mixed_transfer_debit(
     session: AsyncSession, *, user_id: UUID, source_movement_id: UUID
 ) -> bool:
     """Check the originating transfer row without matching unrelated movements."""
-    outgoing = ImportMovement
-    incoming = aliased(ImportMovement)
-    pair = (
-        select(outgoing.id)
-        .join(
-            incoming,
-            and_(
-                incoming.user_id == outgoing.user_id,
-                incoming.attempt_id == outgoing.attempt_id,
-                incoming.row_id == outgoing.row_id,
-            ),
-        )
+    statement = (
+        select(_mixed_transfer_debit_exists())
+        .select_from(ImportMovement)
         .where(
-            outgoing.user_id == user_id,
-            outgoing.id == source_movement_id,
-            outgoing.side == "outgoing",
-            incoming.side == "incoming",
-            outgoing.amount != -incoming.amount,
+            ImportMovement.user_id == user_id,
+            ImportMovement.id == source_movement_id,
         )
     )
-    return bool(await session.scalar(select(pair.exists())))
+    return bool(await session.scalar(statement))
