@@ -53,6 +53,55 @@ async def test_complete_book_has_provenance_audit_and_server_versions(
         )
 
 
+async def test_mixed_transfer_with_linked_credit_stays_unclassified(
+    financial_engine: AsyncEngine,
+) -> None:
+    amounts = ("-1010.00", "1000.00")
+    async with financial_engine.begin() as connection:
+        credit = await book(connection, (amounts[1],))
+        mixed = await book(
+            connection,
+            amounts,
+            owner=credit.owner,
+            transfer_row=True,
+            linked_incoming=credit,
+        )
+        debit_id, credit_id = mixed.facts
+        assert credit_id == credit.facts[0]
+        assert (
+            await connection.scalar(
+                text("SELECT decision FROM import_movements WHERE id=:id"),
+                {"id": mixed.movements[1]},
+            )
+            == "link"
+        )
+        await transfer(connection, mixed, None, credit_id)
+        equal_pair = await book(
+            connection, ("-1000.00", "1000.00"), owner=credit.owner, transfer_row=True
+        )
+        await transfer(connection, equal_pair, *equal_pair.facts)
+
+    with pytest.raises(DBAPIError, match="Mixed transfer debit must be unclassified"):
+        async with financial_engine.begin() as connection:
+            await book(
+                connection,
+                amounts,
+                owner=credit.owner,
+                transfer_row=True,
+                transfer_debit_kind="expense",
+                linked_incoming=credit,
+            )
+
+    with pytest.raises(DBAPIError, match="Mixed transfer debit must be unclassified"):
+        async with financial_engine.begin() as connection:
+            await classify(connection, mixed, debit_id, changes={"kind": "expense"})
+            await classify(connection, mixed, debit_id)
+
+    async with financial_engine.connect() as connection:
+        state = await snapshot(connection, debit_id)
+        assert (state["kind"], state["revision"]) == ("unclassified", 1)
+
+
 async def test_transfer_without_confirmed_link_rolls_back(
     financial_engine: AsyncEngine,
 ) -> None:

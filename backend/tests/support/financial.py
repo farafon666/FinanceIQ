@@ -121,6 +121,8 @@ async def book(
     audit: bool = True,
     result_overrides: dict[str, object] | None = None,
     transfer_row: bool = False,
+    transfer_debit_kind: str = "unclassified",
+    linked_incoming: Book | None = None,
 ) -> Book:
     if owner is None:
         owner = uuid4()
@@ -171,14 +173,19 @@ async def book(
     accounts: tuple[UUID, ...]
     if transfer_row:
         assert len(amounts) == 2
-        incoming_account, incoming_mapping = uuid4(), uuid4()
-        await connection.execute(
-            text(
-                "INSERT INTO accounts(id,user_id,name,currency_code) "
-                "VALUES (:id,:owner,'Synthetic destination','RUB')"
-            ),
-            {"id": incoming_account, "owner": owner},
-        )
+        incoming_mapping = uuid4()
+        if linked_incoming is None:
+            incoming_account = uuid4()
+            await connection.execute(
+                text(
+                    "INSERT INTO accounts(id,user_id,name,currency_code) "
+                    "VALUES (:id,:owner,'Synthetic destination','RUB')"
+                ),
+                {"id": incoming_account, "owner": owner},
+            )
+        else:
+            incoming_account = linked_incoming.account
+            facts = (facts[0], linked_incoming.facts[0])
         await connection.execute(
             text(
                 "INSERT INTO import_account_mappings(id,user_id,attempt_id,source_account_name,account_id) "
@@ -252,6 +259,8 @@ async def book(
             audit=audit,
             result_overrides=result_overrides,
             incoming_account=incoming_account,
+            transfer_debit_kind=transfer_debit_kind,
+            link_incoming=linked_incoming is not None,
         )
     return value
 
@@ -266,6 +275,8 @@ async def accept_book(
     audit: bool = True,
     result_overrides: dict[str, object] | None = None,
     incoming_account: UUID | None = None,
+    transfer_debit_kind: str = "unclassified",
+    link_incoming: bool = False,
 ) -> None:
     owner, account, attempt, action_id = (
         value.owner,
@@ -283,12 +294,13 @@ async def accept_book(
     else:
         source_row_count = 1
         accounts = (account, incoming_account)
-        kinds = ("unclassified", "unclassified")
+        kinds = (transfer_debit_kind, "unclassified")
+    linked_fact = facts[-1] if link_incoming else None
     results = [
         {
             "movement_id": str(movement),
             "transaction_id": str(fact),
-            "decision": "insert",
+            "decision": "link" if fact == linked_fact else "insert",
         }
         for fact, movement in zip(facts, movements, strict=True)
     ]
@@ -302,11 +314,13 @@ async def accept_book(
         "movements": results,
         "source_row_count": source_row_count,
         "movement_count": len(amounts),
-        "transaction_ids": [str(f) for f in facts],
+        "transaction_ids": [str(fact) for fact in facts if fact != linked_fact],
         "classifications": [
             {
                 "transaction_id": str(fact),
-                "state": {
+                "state": await snapshot(connection, fact)
+                if fact == linked_fact
+                else {
                     "kind": kind,
                     "category_id": None,
                     "category_origin": "none",
@@ -327,6 +341,7 @@ async def accept_book(
                 "occurred_on": occurred_on,
             }
             for f, target in zip(facts, accounts, strict=True)
+            if f != linked_fact
         ],
     }
     result |= result_overrides or {}
@@ -344,10 +359,16 @@ async def accept_book(
     ):
         await connection.execute(
             text(
-                "UPDATE import_movements SET decision='insert',result_transaction_id=:fact WHERE id=:movement"
+                "UPDATE import_movements SET decision=:decision,result_transaction_id=:fact WHERE id=:movement"
             ),
-            {"fact": fact, "movement": movement},
+            {
+                "decision": "link" if fact == linked_fact else "insert",
+                "fact": fact,
+                "movement": movement,
+            },
         )
+        if fact == linked_fact:
+            continue
         await connection.execute(
             text(
                 "INSERT INTO transactions(id,user_id,account_id,source_movement_id,occurred_on,amount,description,kind,last_action_id) "

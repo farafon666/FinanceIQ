@@ -8,6 +8,7 @@ from uuid import uuid4
 import asyncpg
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from financeiq.core.config import MigrationSettings, Settings
@@ -144,6 +145,90 @@ def financial_functions(database: TestPostgres) -> list[asyncpg.Record]:
         "WHERE n.nspname='public' AND starts_with(proname,'financial_') "
         "ORDER BY proname",
     )
+
+
+@pytest.mark.parametrize("insert", [True, False], ids=["insert", "set_kind"])
+def test_mixed_transfer_debit_guard_rejects_complete_writes(
+    constraint_database: TestPostgres, insert: bool
+) -> None:
+    database = constraint_database
+    assert database.alembic("downgrade", "0012").returncode == 0
+    amounts = ("-1010.00", "1000.00")
+
+    async def seed(connection: AsyncConnection) -> Book:
+        original = (
+            await book(connection, ("-10.00",))
+            if insert
+            else await book(connection, amounts, transfer_row=True)
+        )
+        await confirmation(connection, original)
+        return original
+
+    original = command(database, seed, runtime=True)
+
+    async def write_expense(connection: AsyncConnection) -> Book:
+        if insert:
+            return await book(
+                connection,
+                amounts,
+                owner=original.owner,
+                account=original.account,
+                transfer_row=True,
+                transfer_debit_kind="expense",
+            )
+        await classify(
+            connection, original, original.facts[0], changes={"kind": "expense"}
+        )
+        return original
+
+    legacy = command(database, write_expense, runtime=True)
+    fact = legacy.facts[0]
+    assert tuple(
+        query(database, f"SELECT kind,amount FROM transactions WHERE id='{fact}'")[0]
+    ) == ("expense", Decimal("-1010.00"))
+    legacy_data = snapshot(database)
+    legacy_functions = financial_functions(database)
+
+    result = database.alembic("--raiseerr", "upgrade", "head")
+    assert result.returncode != 0
+    assert "Migration operation failed." in result.stderr
+    assert database.alembic("current").stdout.strip() == "0012"
+    assert snapshot(database) == legacy_data
+    assert financial_functions(database) == legacy_functions
+
+    async def repair(connection: AsyncConnection) -> None:
+        await classify(connection, legacy, fact)
+
+    command(database, repair, runtime=True)
+    repaired_data = snapshot(database)
+    for direction, target in (
+        ("upgrade", "head"),
+        ("downgrade", "0012"),
+        ("upgrade", "head"),
+    ):
+        result = database.alembic(direction, target)
+        assert result.returncode == 0, result.stderr
+        assert snapshot(database) == repaired_data
+        if target == "0012":
+            assert financial_functions(database) == legacy_functions
+
+    async def refresh_confirmation(connection: AsyncConnection) -> None:
+        await confirmation(connection, original)
+
+    # The legacy insert revoked the former confirmation. Use an active one to
+    # prove that a new rejected insert rolls back the revocation as well.
+    if insert:
+        command(database, refresh_confirmation, runtime=True)
+    before_rejection = snapshot(database)
+    with pytest.raises(DBAPIError) as failure:
+        command(database, write_expense, runtime=True)
+    error = failure.value.orig
+    assert error is not None
+    assert getattr(error, "sqlstate", None) == "23514"
+    assert getattr(error.__cause__, "constraint_name", None) == (
+        "transactions_mixed_transfer_debit_unclassified"
+    )
+    assert snapshot(database) == before_rejection
 
 
 @pytest.mark.parametrize("defect", ["transfer", "refund"])
