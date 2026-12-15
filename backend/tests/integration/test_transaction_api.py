@@ -532,14 +532,15 @@ async def test_rule_assignment_becomes_manual_only_for_active_category(
         f"{CATEGORIES}/{category}/archive", headers=write_headers(client)
     )
     assert archived.status_code == 200
+    before_rejection = (await client.get(f"{TRANSACTIONS}/{second}")).json()
+    assert before_rejection["category_origin"] == "rule"
+    assert before_rejection["categorization_rule_id"] == rule.json()["id"]
     for rejected in (
         await change_category(client, second, category, 2),
         await change_category(client, empty, category, 1),
     ):
         assert rejected.status_code == 409
-    assert (await client.get(f"{TRANSACTIONS}/{second}")).json()[
-        "category_origin"
-    ] == "rule"
+    assert (await client.get(f"{TRANSACTIONS}/{second}")).json() == before_rejection
     decisions = {first: manual.json()}
     for fact, revision in ((second, 2), (empty, 1)):
         cleared = await change_category(client, fact, None, revision)
@@ -2138,11 +2139,13 @@ async def test_refund_replacement_unlink_and_historical_limit(
             "refund",
             str(second),
         )
-    assert (
-        await submit_refund(
-            client, refund, await refund_command(client, refund, unlink)
-        )
-    ).status_code == 200
+    revoked = await submit_refund(
+        client, refund, await refund_command(client, refund, unlink)
+    )
+    assert revoked.status_code == 200
+    assert revoked.json()["kind"] == "unclassified"
+    assert revoked.json()["category_id"] is None
+    assert revoked.json()["category_origin"] == "none"
     assert (await submit_refund(client, refund, command)).json() == result.json()
     assert (
         await submit_refund(client, refund, command | {"category_id": None})
@@ -2155,6 +2158,30 @@ async def test_refund_replacement_unlink_and_historical_limit(
             await refund_command(client, refund, without_category, **consent),
         )
     ).json()["category_origin"] == "manual"
+
+    revoked = await submit_refund(
+        client, refund, await refund_command(client, refund, unlink)
+    )
+    assert revoked.status_code == 200
+    ordinary_kind = "income" if category_kind == "expense" else "expense"
+    account_filter = {"account_id": str(returns.account)}
+    unclassified = await client.get(
+        TRANSACTIONS, params=account_filter | {"kind": "unclassified"}
+    )
+    assert unclassified.status_code == 200
+    assert str(refund) in {item["id"] for item in unclassified.json()["items"]}
+    ordinary_filter = account_filter | {"kind": ordinary_kind}
+    before = await client.get(TRANSACTIONS, params=ordinary_filter)
+    assert before.status_code == 200
+    assert before.json()["items"] == []
+
+    classified = await change_kind(
+        client, refund, ordinary_kind, revoked.json()["revision"]
+    )
+    assert classified.status_code == 200
+    after = await client.get(TRANSACTIONS, params=ordinary_filter)
+    assert after.status_code == 200
+    assert [item["id"] for item in after.json()["items"]] == [str(refund)]
 
 
 async def test_refund_preview_and_confirmation_hide_inaccessible_ids(

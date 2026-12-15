@@ -226,6 +226,210 @@ def test_unlinked_refund_limit_upgrade_preserves_history_and_rejects_new_confirm
     assert snapshot(database) == before
 
 
+@pytest.mark.parametrize(
+    ("amount", "ordinary_kind"), [("60.00", "income"), ("-60.00", "expense")]
+)
+def test_refund_unlink_upgrade_rejects_invalid_writes_and_live_history(
+    constraint_database: TestPostgres, amount: str, ordinary_kind: str
+) -> None:
+    database = constraint_database
+    result = database.alembic("downgrade", "0014")
+    assert result.returncode == 0, result.stderr
+    previous_functions = financial_functions(database)
+
+    async def confirm(connection: AsyncConnection, value: Book) -> None:
+        await classify(
+            connection,
+            value,
+            value.facts[0],
+            changes={"kind": "unclassified", "category_origin": "none"},
+        )
+        await classify(
+            connection,
+            value,
+            value.facts[0],
+            kind="confirm_unlinked_refund",
+            changes={"kind": "refund", "category_origin": "manual"},
+            consents=["unlinked_refund", "unverified_limit"],
+        )
+
+    async def seed(connection: AsyncConnection) -> Book:
+        value = await book(connection, (amount,))
+        await confirm(connection, value)
+        return value
+
+    value = command(database, seed, runtime=True)
+    fact = value.facts[0]
+
+    async def invalid_unlink(connection: AsyncConnection) -> None:
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="unlink_refund",
+            changes={
+                "kind": ordinary_kind,
+                "refund_action_id": None,
+                "category_origin": "none",
+            },
+        )
+
+    async def change_category(connection: AsyncConnection) -> None:
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="set_category",
+            changes={"category_origin": "manual"},
+        )
+
+    command(database, invalid_unlink, runtime=True)
+    command(database, change_category, runtime=True)
+    invalid_history = snapshot(database)
+    result = database.alembic("upgrade", "head")
+    assert result.returncode != 0
+    assert database.alembic("current").stdout.strip() == "0014"
+    assert financial_functions(database) == previous_functions
+    assert snapshot(database) == invalid_history
+
+    async def reclassify(connection: AsyncConnection) -> None:
+        await classify(
+            connection,
+            value,
+            fact,
+            changes={"kind": "unclassified", "category_origin": "none"},
+        )
+        await classify(connection, value, fact, changes={"kind": ordinary_kind})
+
+    command(database, reclassify, runtime=True)
+    corrected_history = snapshot(database)
+    for direction, target in (
+        ("upgrade", "head"),
+        ("downgrade", "0014"),
+        ("upgrade", "head"),
+    ):
+        result = database.alembic(direction, target)
+        assert result.returncode == 0, result.stderr
+        assert snapshot(database) == corrected_history
+        if target == "0014":
+            assert financial_functions(database) == previous_functions
+
+    async def confirm_again(connection: AsyncConnection) -> None:
+        await confirm(connection, value)
+
+    command(database, confirm_again, runtime=True)
+    before = snapshot(database)
+    with pytest.raises(DBAPIError) as failure:
+        command(database, invalid_unlink, runtime=True)
+    error = failure.value.orig
+    assert error is not None
+    assert getattr(error, "sqlstate", None) == "23514"
+    assert getattr(error.__cause__, "constraint_name", None) == (
+        "transactions_unlink_refund_unclassified"
+    )
+    assert snapshot(database) == before
+
+    async def valid_unlink(connection: AsyncConnection) -> dict[str, object]:
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="unlink_refund",
+            changes={
+                "kind": "unclassified",
+                "refund_action_id": None,
+                "category_origin": "none",
+            },
+        )
+        return await transaction_snapshot(connection, fact)
+
+    after = command(database, valid_unlink, runtime=True)
+    assert after["kind"] == "unclassified"
+    assert after["refund_action_id"] is None
+
+
+def test_archived_category_upgrade_rejects_new_origin_for_same_category(
+    constraint_database: TestPostgres,
+) -> None:
+    database = constraint_database
+    result = database.alembic("downgrade", "0014")
+    assert result.returncode == 0, result.stderr
+    category, rule = uuid4(), uuid4()
+
+    async def seed(connection: AsyncConnection) -> Book:
+        value = await book(connection, ("-100.00", "-50.00"))
+        await connection.execute(
+            text(
+                "INSERT INTO categories(id,user_id,name,name_key,kind) "
+                "VALUES (:id,:owner,'Synthetic','synthetic','expense')"
+            ),
+            {"id": category, "owner": value.owner},
+        )
+        await connection.execute(
+            text(
+                "INSERT INTO categorization_rules(id,user_id,category_id,pattern,priority) "
+                "VALUES (:id,:owner,:category,'x',10)"
+            ),
+            {"id": rule, "owner": value.owner, "category": category},
+        )
+        for fact in value.facts:
+            await classify(
+                connection,
+                value,
+                fact,
+                kind="set_category",
+                changes={
+                    "category_id": category,
+                    "category_origin": "rule",
+                    "categorization_rule_id": rule,
+                },
+            )
+        await connection.execute(
+            text("UPDATE categories SET archived_at=clock_timestamp() WHERE id=:id"),
+            {"id": category},
+        )
+        return value
+
+    value = command(database, seed, runtime=True)
+    first, second = value.facts
+    manual: dict[str, object] = {
+        "category_origin": "manual",
+        "categorization_rule_id": None,
+    }
+
+    async def assign_first(connection: AsyncConnection) -> None:
+        await classify(connection, value, first, kind="set_category", changes=manual)
+
+    command(database, assign_first, runtime=True)
+    legacy_data = snapshot(database)
+    result = database.alembic("upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    assert snapshot(database) == legacy_data
+
+    async def assign_second(connection: AsyncConnection) -> None:
+        await classify(connection, value, second, kind="set_category", changes=manual)
+
+    with pytest.raises(DBAPIError) as failure:
+        command(database, assign_second, runtime=True)
+    assert getattr(failure.value.orig, "sqlstate", None) == "23514"
+    assert snapshot(database) == legacy_data
+
+    async def clear_second(connection: AsyncConnection) -> dict[str, object]:
+        await classify(
+            connection,
+            value,
+            second,
+            kind="set_category",
+            changes=manual | {"category_id": None},
+        )
+        return await transaction_snapshot(connection, second)
+
+    after = command(database, clear_second, runtime=True)
+    assert after["category_id"] is None
+    assert after["category_origin"] == "manual"
+    assert after["categorization_rule_id"] is None
+
+
 @pytest.mark.parametrize("insert", [True, False], ids=["insert", "set_kind"])
 def test_mixed_transfer_debit_guard_rejects_complete_writes(
     constraint_database: TestPostgres, insert: bool
