@@ -501,31 +501,25 @@ async def test_rule_assignment_becomes_manual_only_for_active_category(
     )
     assert rule.status_code == 201
     async with financial_engine.begin() as connection:
-        value = await book(connection, ("10.00", "20.00", "30.00"), owner=owner)
-        for fact in value.facts[:2]:
-            await classify(
-                connection,
-                value,
-                fact,
-                kind="set_category",
-                changes={
-                    "category_id": UUID(category),
-                    "category_origin": "rule",
-                    "categorization_rule_id": UUID(rule.json()["id"]),
-                },
-            )
+        assignment = (UUID(category), UUID(rule.json()["id"]))
+        value = await book(
+            connection,
+            ("10.00", "20.00", "30.00"),
+            owner=owner,
+            rule_assignments={0: assignment, 1: assignment},
+        )
     first, second, empty = value.facts
     original = (await client.get(f"{TRANSACTIONS}/{first}")).json()
     assert original["category_origin"] == "rule"
     assert original["categorization_rule_id"] == rule.json()["id"]
-    manual = await change_category(client, first, category, 2)
+    manual = await change_category(client, first, category, 1)
     assert manual.status_code == 200
     assert manual.json() == {
         "id": str(first),
         "category_id": category,
         "category_origin": "manual",
         "categorization_rule_id": None,
-        "revision": 3,
+        "revision": 2,
     }
 
     archived = await client.post(
@@ -536,21 +530,21 @@ async def test_rule_assignment_becomes_manual_only_for_active_category(
     assert before_rejection["category_origin"] == "rule"
     assert before_rejection["categorization_rule_id"] == rule.json()["id"]
     for rejected in (
-        await change_category(client, second, category, 2),
+        await change_category(client, second, category, 1),
         await change_category(client, empty, category, 1),
     ):
         assert rejected.status_code == 409
     assert (await client.get(f"{TRANSACTIONS}/{second}")).json() == before_rejection
     decisions = {first: manual.json()}
-    for fact, revision in ((second, 2), (empty, 1)):
-        cleared = await change_category(client, fact, None, revision)
+    for fact in (second, empty):
+        cleared = await change_category(client, fact, None, 1)
         assert cleared.status_code == 200
         assert cleared.json() == {
             "id": str(fact),
             "category_id": None,
             "category_origin": "manual",
             "categorization_rule_id": None,
-            "revision": revision + 1,
+            "revision": 2,
         }
         decisions[fact] = cleared.json()
 
@@ -588,6 +582,7 @@ async def test_category_write_validates_owners_direction_and_kind(
         await classify(connection, own, unclassified)
         await transfer(connection, own, outgoing)
         for fact in (positive, negative):
+            await classify(connection, own, fact)
             await classify(
                 connection,
                 own,
@@ -610,13 +605,13 @@ async def test_category_write_validates_owners_direction_and_kind(
         (expense_fact, income, 1),
         (unclassified, None, 2),
         (outgoing, expense, 2),
-        (positive, income, 2),
-        (negative, expense, 2),
+        (positive, income, 3),
+        (negative, expense, 3),
     ):
         response = await change_category(client, fact, category, revision)
         assert response.status_code == 409
     for fact, category in ((positive, expense), (negative, income)):
-        response = await change_category(client, fact, category, 2)
+        response = await change_category(client, fact, category, 3)
         assert response.status_code == 200
         assert response.json()["category_id"] == category
     async with financial_engine.connect() as connection:
@@ -853,8 +848,9 @@ async def test_kind_change_persists_audit_and_replays_the_original_result(
         if origin != "manual_none"
         else None
     )
-    rule_id = None
+    rule_assignments = None
     if origin == "rule":
+        assert category_id is not None
         rule = await client.post(
             "/api/v1/categorization-rules",
             json={
@@ -866,39 +862,50 @@ async def test_kind_change_persists_audit_and_replays_the_original_result(
             headers=write_headers(client),
         )
         assert rule.status_code == 201
-        rule_id = UUID(rule.json()["id"])
+        rule_assignments = {0: (category_id, UUID(rule.json()["id"]))}
     async with financial_engine.begin() as connection:
-        value = await book(connection, (amount,), owner=owner)
+        value = await book(
+            connection, (amount,), owner=owner, rule_assignments=rule_assignments
+        )
         history = await confirmation(connection, value)
         balance = await confirmation(connection, value, balance=True)
         fact = value.facts[0]
-        await classify(
-            connection,
-            value,
-            fact,
-            kind="set_category",
-            changes={
-                "category_id": category_id,
-                "category_origin": "rule" if rule_id is not None else "manual",
-                "categorization_rule_id": rule_id,
-            },
-        )
+        if rule_assignments is None:
+            await classify(
+                connection,
+                value,
+                fact,
+                kind="set_category",
+                changes={"category_id": category_id, "category_origin": "manual"},
+            )
         before = await snapshot(connection, fact)
     async with financial_engine.begin() as connection:
         await archive_account(connection, value)
 
     original_view = (await client.get(f"{TRANSACTIONS}/{fact}")).json()
+    original_revision = 1 if origin == "rule" else 2
+    assert original_view["revision"] == original_revision
+    changed_revision = original_revision + 1
     request_id = uuid4()
-    no_op = await change_kind(client, fact, ordinary_kind, 2, request_id)
-    assert no_op.status_code == 200 and no_op.json()["revision"] == 2
+    no_op = await change_kind(
+        client, fact, ordinary_kind, original_revision, request_id
+    )
+    assert no_op.status_code == 200 and no_op.json()["revision"] == original_revision
     assert no_op.json()["category_id"] == original_view["category_id"]
     if category_id is not None:
-        rejected = await change_kind(client, fact, "unclassified", 2, request_id)
+        rejected = await change_kind(
+            client, fact, "unclassified", original_revision, request_id
+        )
         assert rejected.status_code == 409
         assert (await client.get(f"{TRANSACTIONS}/{fact}")).json() == original_view
     clear_category = category_id is not None
     changed = await change_kind(
-        client, fact, "unclassified", 2, request_id, clear_category=clear_category
+        client,
+        fact,
+        "unclassified",
+        original_revision,
+        request_id,
+        clear_category=clear_category,
     )
     assert changed.status_code == 200
     assert changed.headers["cache-control"] == "no-store"
@@ -908,7 +915,7 @@ async def test_kind_change_persists_audit_and_replays_the_original_result(
         "category_id": None,
         "category_origin": "none",
         "categorization_rule_id": None,
-        "revision": 3,
+        "revision": changed_revision,
     }
     new_view = original_view | changed.json()
     assert (await client.get(f"{TRANSACTIONS}/{fact}")).json() == new_view
@@ -921,15 +928,18 @@ async def test_kind_change_persists_audit_and_replays_the_original_result(
 
     wrong_kind = "income" if ordinary_kind == "expense" else "expense"
     for rejected in (
-        await change_kind(client, fact, wrong_kind, 3),
-        await change_kind(client, fact, ordinary_kind, 2),
-        await change_kind(client, fact, ordinary_kind, 3, request_id),
-        await change_kind(client, fact, ordinary_kind, 3, value.action),
+        await change_kind(client, fact, wrong_kind, changed_revision),
+        await change_kind(client, fact, ordinary_kind, original_revision),
+        await change_kind(client, fact, ordinary_kind, changed_revision, request_id),
+        await change_kind(client, fact, ordinary_kind, changed_revision, value.action),
     ):
         assert rejected.status_code == 409
-    restored = await change_kind(client, fact, ordinary_kind, 3)
+    restored = await change_kind(client, fact, ordinary_kind, changed_revision)
     assert restored.status_code == 200
-    assert restored.json() == changed.json() | {"kind": ordinary_kind, "revision": 4}
+    assert restored.json() == changed.json() | {
+        "kind": ordinary_kind,
+        "revision": changed_revision + 1,
+    }
 
     async with financial_engine.connect() as connection:
         audit = (
@@ -948,7 +958,7 @@ async def test_kind_change_persists_audit_and_replays_the_original_result(
         assert audit.details["accepted_plan"]["parameters"] == {
             "transaction_id": str(fact),
             "kind": "unclassified",
-            "expected_revision": 2,
+            "expected_revision": original_revision,
             "clear_category": clear_category,
         }
         assert audit.before_state == before
@@ -958,7 +968,7 @@ async def test_kind_change_persists_audit_and_replays_the_original_result(
             "category_origin": "none",
             "categorization_rule_id": None,
             "last_action_id": str(audit.id),
-            "revision": 3,
+            "revision": changed_revision,
         }
         invariants = await connection.execute(
             text(
@@ -982,14 +992,26 @@ async def test_kind_change_persists_audit_and_replays_the_original_result(
         assert invariants.one() == (1, None, None, value.movements[0], ordinary_kind)
 
     replayed = await change_kind(
-        client, fact, "unclassified", 2, request_id, clear_category=clear_category
+        client,
+        fact,
+        "unclassified",
+        original_revision,
+        request_id,
+        clear_category=clear_category,
     )
     assert replayed.status_code == 200 and replayed.json() == changed.json()
     async with financial_engine.begin() as connection:
         await cancel(connection, value)
-    assert (await change_kind(client, fact, "unclassified", 4)).status_code == 404
+    assert (
+        await change_kind(client, fact, "unclassified", changed_revision + 1)
+    ).status_code == 404
     replayed = await change_kind(
-        client, fact, "unclassified", 2, request_id, clear_category=clear_category
+        client,
+        fact,
+        "unclassified",
+        original_revision,
+        request_id,
+        clear_category=clear_category,
     )
     assert replayed.status_code == 200 and replayed.json() == changed.json()
 
@@ -1012,6 +1034,7 @@ async def test_kind_change_preserves_relationships_and_owner_scope(
             kind="link_refund",
             changes={"kind": "refund", "refund_of_transaction_id": original},
         )
+        await classify(connection, value, unlinked)
         await classify(
             connection,
             value,
@@ -1027,7 +1050,7 @@ async def test_kind_change_preserves_relationships_and_owner_scope(
     foreign = await change_kind(other, original, "unclassified", 1)
     assert missing.status_code == foreign.status_code == 404
     assert missing.json() == foreign.json()
-    for fact, revision in ((original, 1), (linked, 2), (unlinked, 2), (outgoing, 2)):
+    for fact, revision in ((original, 1), (linked, 2), (unlinked, 3), (outgoing, 2)):
         response = await change_kind(
             client, fact, "unclassified", revision, clear_category=True
         )
@@ -1581,6 +1604,12 @@ async def test_transfer_change_completes_replaces_and_releases_a_pair(
         str(first): "unclassified",
         str(replacement): "transfer",
     }
+    income_filter = {"kind": "income", "account_id": str(credit.account)}
+    income = await client.get(TRANSACTIONS, params=income_filter)
+    assert income.status_code == 200 and income.json()["items"] == []
+    assert (await change_kind(client, first, "income", 3)).status_code == 200
+    income = await client.get(TRANSACTIONS, params=income_filter)
+    assert [item["id"] for item in income.json()["items"]] == [str(first)]
 
     preview = await preview_transfer_change(client, replacement)
     unlink = transfer_change_command(preview)
@@ -2182,6 +2211,13 @@ async def test_refund_replacement_unlink_and_historical_limit(
     after = await client.get(TRANSACTIONS, params=ordinary_filter)
     assert after.status_code == 200
     assert [item["id"] for item in after.json()["items"]] == [str(refund)]
+    assert (await refund_preview(client, refund, confirm)).status_code == 409
+    assert (
+        await submit_refund(client, refund, command | {"request_id": str(uuid4())})
+    ).status_code == 409
+    assert (await client.get(f"{TRANSACTIONS}/{refund}")).json()[
+        "kind"
+    ] == ordinary_kind
 
 
 async def test_refund_preview_and_confirmation_hide_inaccessible_ids(

@@ -123,6 +123,7 @@ async def book(
     transfer_row: bool = False,
     transfer_debit_kind: str = "unclassified",
     linked_incoming: Book | None = None,
+    rule_assignments: dict[int, tuple[UUID, UUID]] | None = None,
 ) -> Book:
     if owner is None:
         owner = uuid4()
@@ -261,6 +262,7 @@ async def book(
             incoming_account=incoming_account,
             transfer_debit_kind=transfer_debit_kind,
             link_incoming=linked_incoming is not None,
+            rule_assignments=rule_assignments,
         )
     return value
 
@@ -277,6 +279,7 @@ async def accept_book(
     incoming_account: UUID | None = None,
     transfer_debit_kind: str = "unclassified",
     link_incoming: bool = False,
+    rule_assignments: dict[int, tuple[UUID, UUID]] | None = None,
 ) -> None:
     owner, account, attempt, action_id = (
         value.owner,
@@ -296,6 +299,9 @@ async def accept_book(
         accounts = (account, incoming_account)
         kinds = (transfer_debit_kind, "unclassified")
     linked_fact = facts[-1] if link_incoming else None
+    assignments = [
+        (rule_assignments or {}).get(index, (None, None)) for index in range(len(facts))
+    ]
     results = [
         {
             "movement_id": str(movement),
@@ -322,9 +328,9 @@ async def accept_book(
                 if fact == linked_fact
                 else {
                     "kind": kind,
-                    "category_id": None,
-                    "category_origin": "none",
-                    "categorization_rule_id": None,
+                    "category_id": str(category) if category else None,
+                    "category_origin": "rule" if rule else "none",
+                    "categorization_rule_id": str(rule) if rule else None,
                     "refund_of_transaction_id": None,
                     "refund_action_id": None,
                     "last_action_id": str(action_id),
@@ -332,7 +338,9 @@ async def accept_book(
                     "cancelled_by_id": None,
                 },
             }
-            for fact, kind in zip(facts, kinds, strict=True)
+            for fact, kind, (category, rule) in zip(
+                facts, kinds, assignments, strict=True
+            )
         ],
         "facts": [
             {
@@ -354,8 +362,8 @@ async def accept_book(
         parameters=parameters,
         result=result,
     )
-    for amount, fact, movement, target, kind in zip(
-        amounts, facts, movements, accounts, kinds, strict=True
+    for amount, fact, movement, target, kind, (category, rule) in zip(
+        amounts, facts, movements, accounts, kinds, assignments, strict=True
     ):
         await connection.execute(
             text(
@@ -371,8 +379,9 @@ async def accept_book(
             continue
         await connection.execute(
             text(
-                "INSERT INTO transactions(id,user_id,account_id,source_movement_id,occurred_on,amount,description,kind,last_action_id) "
-                "VALUES (:id,:owner,:account,:movement,:day,:amount,'',:kind,:action)"
+                "INSERT INTO transactions(id,user_id,account_id,source_movement_id,occurred_on,amount,"
+                "description,kind,category_id,category_origin,categorization_rule_id,last_action_id) "
+                "VALUES (:id,:owner,:account,:movement,:day,:amount,'',:kind,:category,:origin,:rule,:action)"
             ),
             {
                 "id": fact,
@@ -381,6 +390,9 @@ async def accept_book(
                 "movement": movement,
                 "amount": Decimal(amount),
                 "kind": kind,
+                "category": category,
+                "origin": "rule" if rule else "none",
+                "rule": rule,
                 "action": action_id,
                 "day": date.fromisoformat(occurred_on),
             },

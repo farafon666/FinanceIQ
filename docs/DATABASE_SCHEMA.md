@@ -527,6 +527,68 @@ WHERE fact.cancelled_by_id IS NULL AND fact.kind IN ('income', 'expense')
 
 Исправление типа оформляется отдельной командой с аудитом. После разбора и исправления действующих операций upgrade можно повторить. Проверка архивных категорий применяется к записям после обновления. Upgrade и downgrade сохраняют строки и аудит. Downgrade восстанавливает определение `financial_prepare_fact` из `0014`.
 
+### 8.10. Ручная категория, замена перевода и подтверждение возврата в `0016`
+
+Немедленный `AFTER UPDATE`-триггер `financial_transaction_transition` сверяет состояния `OLD` и `NEW` с типом действия по владельцу и `last_action_id`. Он работает после проверки действия в `financial_prepare_fact`. PostgreSQL отклоняет нарушение с SQLSTATE `23514` и диагностическим именем из таблицы.
+
+| Действие | Требование | Диагностическое имя |
+| --- | --- | --- |
+| `set_category` | `category_origin = 'manual'`, в том числе при `category_id IS NULL`. Правило можно сохранить при первоначальной записи факта через `import_confirm`. | `transactions_set_category_manual_origin` |
+| `replace_transfer` | Исключённая сторона переходит из `transfer` в `unclassified`. Для последующей классификации требуется отдельное действие. | `transactions_replace_transfer_unclassified` |
+| `confirm_unlinked_refund` | Исходный тип — `unclassified`. PostgreSQL также проверяет оба согласия и лимит последнего оригинала. | `transactions_confirm_unlinked_refund_from_unclassified` |
+
+Upgrade проверяет действующие факты под блокировкой `SHARE ROW EXCLUSIVE` на `transactions`. Для категории и типа он выбирает последнее изменение соответствующих полей по числовой ревизии. Для несвязанного возврата он читает снимок действия из текущего `refund_action_id`. Конфликт откатывает миграцию целиком с сохранением ревизии `0015`. Следующий запрос от `financeiq_migrator` показывает конфликтующие действия.
+
+```sql
+SELECT fact.id AS transaction_id, action.id AS action_id,
+       'transactions_set_category_manual_origin' AS violation
+FROM public.transactions fact
+CROSS JOIN LATERAL (
+    SELECT audit.action_id
+    FROM public.financial_action_transactions audit
+    WHERE audit.user_id = fact.user_id AND audit.transaction_id = fact.id
+      AND (audit.before_state->'category_id', audit.before_state->'category_origin',
+           audit.before_state->'categorization_rule_id') IS DISTINCT FROM
+          (audit.after_state->'category_id', audit.after_state->'category_origin',
+           audit.after_state->'categorization_rule_id')
+    ORDER BY (audit.after_state->>'revision')::bigint DESC
+    LIMIT 1
+) latest
+JOIN public.financial_actions action
+  ON action.user_id = fact.user_id AND action.id = latest.action_id
+WHERE fact.cancelled_by_id IS NULL AND fact.category_origin <> 'manual'
+  AND action.action_type = 'set_category'
+UNION ALL
+SELECT fact.id, action.id, 'transactions_replace_transfer_unclassified'
+FROM public.transactions fact
+CROSS JOIN LATERAL (
+    SELECT audit.action_id, audit.before_state->>'kind' AS before_kind
+    FROM public.financial_action_transactions audit
+    WHERE audit.user_id = fact.user_id AND audit.transaction_id = fact.id
+      AND (audit.before_state->>'kind') IS DISTINCT FROM (audit.after_state->>'kind')
+    ORDER BY (audit.after_state->>'revision')::bigint DESC
+    LIMIT 1
+) latest
+JOIN public.financial_actions action
+  ON action.user_id = fact.user_id AND action.id = latest.action_id
+WHERE fact.cancelled_by_id IS NULL AND fact.kind NOT IN ('transfer', 'unclassified')
+  AND action.action_type = 'replace_transfer' AND latest.before_kind = 'transfer'
+UNION ALL
+SELECT fact.id, action.id, 'transactions_confirm_unlinked_refund_from_unclassified'
+FROM public.transactions fact
+JOIN public.financial_actions action
+  ON action.user_id = fact.user_id AND action.id = fact.refund_action_id
+JOIN public.financial_action_transactions audit
+  ON audit.user_id = fact.user_id AND audit.action_id = action.id
+ AND audit.transaction_id = fact.id
+WHERE fact.cancelled_by_id IS NULL AND fact.kind = 'refund'
+  AND fact.refund_of_transaction_id IS NULL
+  AND action.action_type = 'confirm_unlinked_refund'
+  AND (audit.before_state->>'kind') IS DISTINCT FROM 'unclassified';
+```
+
+Владелец исправляет операцию отдельной командой с аудитом. Для категории нужно подтвердить ручной выбор, включая «Без категории». Для исключённой стороны перевода следует выбрать `unclassified`, явно подтвердить снятие категории при необходимости и предварительно урегулировать зависимые возвраты. У несвязанного возврата следует отозвать подтверждение и при необходимости снова подтвердить его из `unclassified`. После исправлений повторяют `upgrade`. Downgrade `0016 → 0015` удаляет триггер и его функцию с сохранением строк и аудита. [Ручная категория и финансовые связи](API_CONVENTIONS.md#81-ручная-категория-операции)
+
 ## 9. Изоляция и хранение
 
 user_id берется из сессии, все SELECT/UPDATE/списки/JOIN scoped; чужой ID не раскрывает существование ресурса. Составные FK защищают запись, **не произвольный SELECT**. RLS первоначально не используется (D-03). Финансовые значения, исходные поля и причины не выводятся в технические логи/SQL-ошибки клиенту.

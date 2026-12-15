@@ -27,7 +27,7 @@ from financeiq.modules.categories.repository import (
 )
 from financeiq.modules.categories.rule_service import load_matching_rules
 from financeiq.shared.financial_evidence import TransactionKind
-from tests.support.financial import book, cancel, classify, confirmation, snapshot
+from tests.support.financial import book, cancel, confirmation, snapshot
 from tests.support.postgres import TestPostgres
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
@@ -323,20 +323,18 @@ async def test_category_archive_and_restore_preserve_history_and_disable_rules(
 
     owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
     async with financial_engine.begin() as connection:
-        active = await book(connection, owner=owner, occurred_on="2020-10-02")
-        cancelled = await book(connection, owner=owner, occurred_on="2020-10-02")
-        for value, rule in ((active, first), (cancelled, second)):
-            await classify(
-                connection,
-                value,
-                value.facts[0],
-                kind="set_category",
-                changes={
-                    "category_id": UUID(category_id),
-                    "category_origin": "rule",
-                    "categorization_rule_id": UUID(rule["id"]),
-                },
-            )
+        active = await book(
+            connection,
+            owner=owner,
+            occurred_on="2020-10-02",
+            rule_assignments={0: (UUID(category_id), UUID(first["id"]))},
+        )
+        cancelled = await book(
+            connection,
+            owner=owner,
+            occurred_on="2020-10-02",
+            rule_assignments={0: (UUID(category_id), UUID(second["id"]))},
+        )
         await cancel(connection, cancelled)
         anchor = await confirmation(
             connection, active, balance=True, start="2020-10-01"
@@ -590,19 +588,12 @@ async def test_rules_can_change_target_and_activity_without_rewriting_history(
             select(Category.user_id).where(Category.id == UUID(category_id))
         )
         assert isinstance(owner, UUID)
-        accepted = await book(connection, owner=owner)
-        fact = accepted.facts[0]
-        await classify(
+        accepted = await book(
             connection,
-            accepted,
-            fact,
-            kind="set_category",
-            changes={
-                "category_id": UUID(category_id),
-                "category_origin": "rule",
-                "categorization_rule_id": UUID(original["id"]),
-            },
+            owner=owner,
+            rule_assignments={0: (UUID(category_id), UUID(original["id"]))},
         )
+        fact = accepted.facts[0]
         before = await snapshot(connection, fact)
 
     reprioritized = await client.patch(

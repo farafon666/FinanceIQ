@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from financeiq.db.session import create_session_factory
 from financeiq.modules.transactions.models import Transaction
 from tests.support.financial import (
+    accept_book,
     action,
     archive_account,
     book,
@@ -297,6 +298,7 @@ async def test_unlinked_refund_needs_both_acknowledgements(
 ) -> None:
     async with financial_engine.begin() as connection:
         value = await book(connection, ("30.00",))
+        await classify(connection, value, value.facts[0])
 
     async def command(connection: AsyncConnection) -> None:
         await classify(
@@ -816,7 +818,8 @@ async def test_category_direction_archive_and_rule_history(
     financial_engine: AsyncEngine, kind: str
 ) -> None:
     async with financial_engine.begin() as connection:
-        value = await book(connection, ("100.00" if kind == "income" else "-100.00",))
+        amounts = ("100.00" if kind == "income" else "-100.00",)
+        value = await book(connection, amounts, accept=False)
         category, rule = uuid4(), uuid4()
         await connection.execute(
             text(
@@ -830,16 +833,8 @@ async def test_category_direction_archive_and_rule_history(
             ),
             {"id": rule, "owner": value.owner, "category": category},
         )
-        await classify(
-            connection,
-            value,
-            value.facts[0],
-            kind="set_category",
-            changes={
-                "category_id": category,
-                "category_origin": "rule",
-                "categorization_rule_id": rule,
-            },
+        await accept_book(
+            connection, value, amounts, rule_assignments={0: (category, rule)}
         )
     async with financial_engine.begin() as connection:
         await connection.execute(
