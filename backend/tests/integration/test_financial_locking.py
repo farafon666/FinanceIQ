@@ -158,6 +158,45 @@ async def test_category_archive_and_direct_rule_insert(
         assert rules.all() == ([] if archive_first else [False])
 
 
+async def test_unlinked_refund_rechecks_historical_limit_after_waiting(
+    financial_engine: AsyncEngine,
+) -> None:
+    async with financial_engine.begin() as connection:
+        value = await book(connection, ("-100.00", "60.00", "60.00"))
+        original, candidate, competing = value.facts
+        linked = {"kind": "refund", "refund_of_transaction_id": original}
+        await classify(connection, value, candidate, kind="link_refund", changes=linked)
+        await classify(
+            connection,
+            value,
+            candidate,
+            kind="unlink_refund",
+            changes={
+                "kind": "unclassified",
+                "refund_of_transaction_id": None,
+                "refund_action_id": None,
+            },
+        )
+        before = await snapshot(connection, candidate)
+
+    async def link(connection: AsyncConnection) -> None:
+        await classify(connection, value, competing, kind="link_refund", changes=linked)
+
+    async def confirm(connection: AsyncConnection) -> None:
+        await classify(
+            connection,
+            value,
+            candidate,
+            kind="confirm_unlinked_refund",
+            changes={"kind": "refund", "category_origin": "manual"},
+            consents=["unlinked_refund", "unverified_limit"],
+        )
+
+    assert await race(financial_engine, link, confirm) == "23514"
+    async with financial_engine.connect() as connection:
+        assert await snapshot(connection, candidate) == before
+
+
 async def test_two_partial_refunds_cannot_exceed_the_original(
     financial_engine: AsyncEngine,
 ) -> None:

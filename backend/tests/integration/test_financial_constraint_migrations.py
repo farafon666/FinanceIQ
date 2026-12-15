@@ -147,6 +147,85 @@ def financial_functions(database: TestPostgres) -> list[asyncpg.Record]:
     )
 
 
+def test_unlinked_refund_limit_upgrade_preserves_history_and_rejects_new_confirmation(
+    constraint_database: TestPostgres,
+) -> None:
+    database = constraint_database
+    result = database.alembic("downgrade", "0013")
+    assert result.returncode == 0, result.stderr
+
+    async def seed(connection: AsyncConnection) -> Book:
+        value = await book(connection, ("-100.00", "60.00", "60.00"))
+        original, candidate, competing = value.facts
+        linked = {"kind": "refund", "refund_of_transaction_id": original}
+        await classify(connection, value, candidate, kind="link_refund", changes=linked)
+        await classify(
+            connection,
+            value,
+            candidate,
+            kind="unlink_refund",
+            changes={
+                "kind": "unclassified",
+                "refund_of_transaction_id": None,
+                "refund_action_id": None,
+            },
+        )
+        await classify(connection, value, competing, kind="link_refund", changes=linked)
+        return value
+
+    value = command(database, seed, runtime=True)
+    _, candidate, _ = value.facts
+
+    async def confirm(connection: AsyncConnection) -> None:
+        await classify(
+            connection,
+            value,
+            candidate,
+            kind="confirm_unlinked_refund",
+            changes={"kind": "refund", "category_origin": "manual"},
+            consents=["unlinked_refund", "unverified_limit"],
+        )
+
+    command(database, confirm, runtime=True)
+    legacy_data = snapshot(database)
+    legacy_functions = financial_functions(database)
+    for direction, target in (
+        ("upgrade", "head"),
+        ("downgrade", "0013"),
+        ("upgrade", "head"),
+    ):
+        result = database.alembic(direction, target)
+        assert result.returncode == 0, result.stderr
+        assert snapshot(database) == legacy_data
+        if target == "0013":
+            assert financial_functions(database) == legacy_functions
+
+    async def unlink(connection: AsyncConnection) -> None:
+        await classify(
+            connection,
+            value,
+            candidate,
+            kind="unlink_refund",
+            changes={
+                "kind": "unclassified",
+                "refund_action_id": None,
+                "category_origin": "none",
+            },
+        )
+
+    command(database, unlink, runtime=True)
+    before = snapshot(database)
+    with pytest.raises(DBAPIError) as failure:
+        command(database, confirm, runtime=True)
+    error = failure.value.orig
+    assert error is not None
+    assert getattr(error, "sqlstate", None) == "23514"
+    assert getattr(error.__cause__, "constraint_name", None) == (
+        "transactions_unlinked_refund_historical_limit"
+    )
+    assert snapshot(database) == before
+
+
 @pytest.mark.parametrize("insert", [True, False], ids=["insert", "set_kind"])
 def test_mixed_transfer_debit_guard_rejects_complete_writes(
     constraint_database: TestPostgres, insert: bool

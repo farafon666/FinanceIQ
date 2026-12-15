@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import inspect as sa_inspect
@@ -314,6 +314,108 @@ async def test_unlinked_refund_needs_both_acknowledgements(
     else:
         async with financial_engine.begin() as connection:
             await command(connection)
+
+
+async def test_unlinked_refund_uses_exact_remaining_limit_of_latest_original(
+    financial_engine: AsyncEngine,
+) -> None:
+    async with financial_engine.begin() as connection:
+        value = await book(
+            connection, ("-100.00", "-100.00", "40.00", "40.01", "60.00")
+        )
+        earlier, latest, exact, excess, competing = value.facts
+        for refund in (exact, excess):
+            for original in (earlier, latest):
+                await classify(
+                    connection,
+                    value,
+                    refund,
+                    kind="link_refund",
+                    changes={"kind": "refund", "refund_of_transaction_id": original},
+                )
+            await classify(
+                connection,
+                value,
+                refund,
+                kind="unlink_refund",
+                changes={
+                    "kind": "unclassified",
+                    "refund_of_transaction_id": None,
+                    "refund_action_id": None,
+                },
+            )
+        await classify(
+            connection,
+            value,
+            competing,
+            kind="link_refund",
+            changes={"kind": "refund", "refund_of_transaction_id": latest},
+        )
+
+    async def confirm(connection: AsyncConnection, refund_id: UUID) -> None:
+        await classify(
+            connection,
+            value,
+            refund_id,
+            kind="confirm_unlinked_refund",
+            changes={"kind": "refund", "category_origin": "manual"},
+            consents=["unlinked_refund", "unverified_limit"],
+        )
+
+    async with financial_engine.begin() as connection:
+        await confirm(connection, exact)
+    async with rejected(financial_engine) as connection:
+        await confirm(connection, excess)
+
+
+async def test_cancelled_latest_original_allows_unlinked_refund(
+    financial_engine: AsyncEngine,
+) -> None:
+    async with financial_engine.begin() as connection:
+        earlier = await book(connection)
+        latest = await book(connection, owner=earlier.owner)
+        value = await book(connection, ("60.00", "60.00"), owner=earlier.owner)
+        candidate, competing = value.facts
+        for original in (earlier, latest):
+            await classify(
+                connection,
+                value,
+                candidate,
+                kind="link_refund",
+                changes={
+                    "kind": "refund",
+                    "refund_of_transaction_id": original.facts[0],
+                },
+            )
+        await classify(
+            connection,
+            value,
+            candidate,
+            kind="unlink_refund",
+            changes={
+                "kind": "unclassified",
+                "refund_of_transaction_id": None,
+                "refund_action_id": None,
+            },
+        )
+        await classify(
+            connection,
+            value,
+            competing,
+            kind="link_refund",
+            changes={"kind": "refund", "refund_of_transaction_id": earlier.facts[0]},
+        )
+        await cancel(connection, latest)
+
+    async with financial_engine.begin() as connection:
+        await classify(
+            connection,
+            value,
+            candidate,
+            kind="confirm_unlinked_refund",
+            changes={"kind": "refund", "category_origin": "manual"},
+            consents=["unlinked_refund", "unverified_limit"],
+        )
 
 
 @pytest.mark.parametrize(

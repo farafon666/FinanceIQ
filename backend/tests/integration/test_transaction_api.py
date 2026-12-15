@@ -2036,19 +2036,32 @@ async def test_linked_refunds_use_their_own_period_and_exact_limit(
         assert invariants.one() == (3, None, None)
 
 
+@pytest.mark.parametrize(
+    ("original_amounts", "refund_amount", "category_kind"),
+    [
+        (("-75.00", "-100.00"), "60.00", "expense"),
+        (("75.00", "100.00"), "-60.00", "income"),
+    ],
+    ids=["purchase_refund", "income_refund"],
+)
 async def test_refund_replacement_unlink_and_historical_limit(
     transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
     financial_engine: AsyncEngine,
+    original_amounts: tuple[str, ...],
+    refund_amount: str,
+    category_kind: str,
 ) -> None:
     client, _ = transaction_clients
     owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
-    income_category = await create_category(client, "income")
-    expense_category = await create_category(client, "expense")
+    category = await create_category(client, category_kind)
+    wrong_category = await create_category(
+        client, "income" if category_kind == "expense" else "expense"
+    )
     async with financial_engine.begin() as connection:
-        credits = await book(connection, ("60.00", "25.00"), owner=owner)
-        debit = await book(connection, ("-20.00", "-10.00"), owner=owner)
-    first, second = credits.facts
-    refund, competing = debit.facts
+        originals = await book(connection, original_amounts, owner=owner)
+        returns = await book(connection, (refund_amount, refund_amount), owner=owner)
+    first, second = originals.facts
+    refund, competing = returns.facts
     link: dict[str, object] = {
         "operation": "link",
         "original_transaction_id": str(first),
@@ -2073,12 +2086,10 @@ async def test_refund_replacement_unlink_and_historical_limit(
 
     confirm: dict[str, object] = {
         "operation": "confirm_unlinked",
-        "category_id": income_category,
+        "category_id": category,
     }
     assert (
-        await refund_preview(
-            client, refund, confirm | {"category_id": expense_category}
-        )
+        await refund_preview(client, refund, confirm | {"category_id": wrong_category})
     ).status_code == 409
     preview = await refund_preview(client, refund, confirm)
     assert preview.json()["after"]["refund_warning"] == "unverified_limit"
