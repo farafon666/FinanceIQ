@@ -478,7 +478,6 @@ async def transfer(
 ) -> UUID:
     identity, action_id = uuid4(), uuid4()
     sides = [side for side in (outgoing, incoming) if side is not None]
-    before = {side: await snapshot(connection, side) for side in sides}
     await action(
         connection,
         value.owner,
@@ -498,6 +497,20 @@ async def transfer(
         result={"transaction_ids": [str(side) for side in sides]},
         consents=["own_accounts"] if consents is None else consents,
     )
+    await write_transfer_link(
+        connection, value, action_id, identity, outgoing, incoming
+    )
+    return identity
+
+
+async def write_transfer_link(
+    connection: AsyncConnection,
+    value: Book,
+    action_id: UUID,
+    identity: UUID,
+    outgoing: UUID | None,
+    incoming: UUID | None,
+) -> None:
     await connection.execute(
         text(
             "INSERT INTO transfer_links(id,user_id,outgoing_transaction_id,incoming_transaction_id,confirmation_action_id) "
@@ -511,7 +524,10 @@ async def transfer(
             "action": action_id,
         },
     )
-    for side in sides:
+    for side in (outgoing, incoming):
+        if side is None:
+            continue
+        before = await snapshot(connection, side)
         await connection.execute(
             text(
                 "UPDATE transactions SET kind='transfer',category_id=NULL,category_origin='none',"
@@ -519,8 +535,43 @@ async def transfer(
             ),
             {"id": side, "action": action_id},
         )
-        await item(connection, value.owner, action_id, side, before[side])
-    return identity
+        await item(connection, value.owner, action_id, side, before)
+
+
+async def confirm_transfers_in_one_action(
+    connection: AsyncConnection, value: Book, *, write_second: bool = True
+) -> UUID:
+    first, second = value.facts
+    outgoing_ids = (first, second)
+    link_ids = (uuid4(), uuid4())
+    written_sides = outgoing_ids if write_second else (first,)
+    action_id, _ = await action(
+        connection,
+        value.owner,
+        "confirm_transfer",
+        account=value.account,
+        parameters={
+            "request": {
+                "transaction_id": str(first),
+                "expected_revision": 1,
+                "counterpart": None,
+                "clear_categories": False,
+            },
+            "transfer_links": [
+                {
+                    "id": str(link_id),
+                    "outgoing_transaction_id": str(outgoing),
+                    "incoming_transaction_id": None,
+                }
+                for link_id, outgoing in zip(link_ids, outgoing_ids, strict=True)
+            ],
+        },
+        result={"transaction_ids": [str(side) for side in written_sides]},
+        consents=["own_accounts"],
+    )
+    for link_id, outgoing in zip(link_ids, written_sides, strict=False):
+        await write_transfer_link(connection, value, action_id, link_id, outgoing, None)
+    return action_id
 
 
 async def confirmation(

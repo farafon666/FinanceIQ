@@ -600,10 +600,23 @@ WHERE fact.cancelled_by_id IS NULL AND fact.kind = 'refund'
 | `set_kind` | Для перехода в `unclassified` с назначенной категорией `accepted_plan.parameters.clear_category` содержит JSON boolean `true`. | `transactions_set_kind_clear_category` |
 | `set_kind` | При выходе из `unclassified` категория, её происхождение и ссылка на правило сохраняют исходные значения. Категорию можно выбрать отдельным `set_category`. | `transactions_set_kind_preserve_category` |
 
-Upgrade устанавливает проверки для новых действий и сохраняет всю историю. Следующий запрос от `financeiq_migrator` находит ранее записанные нарушения. Он показывает затронутые UUID, включая уже исправленные или отменённые операции. Перед исправлением отдельной командой с аудитом следует сверить текущее состояние. Downgrade до `0016` удаляет триггеры и их функции с сохранением данных и аудита.
+Upgrade устанавливает проверки для новых действий и сохраняет всю историю. Downgrade до `0016` удаляет триггеры и их функции с сохранением данных и аудита.
+
+### 8.12. Согласие на снятие категории и результат подтверждения перевода в `0018`
+
+Те же отложенные триггеры проверяют снятие прямой категории по снимкам до и после действия. Согласие требуется для назначений пользователя и правил. Связанный возврат наследует категорию оригинала.
+
+| Действие | Требование | Диагностическое имя |
+| --- | --- | --- |
+| `confirm_transfer` | При снятии категории `accepted_plan.parameters.request.clear_categories` содержит JSON boolean `true`. | `transactions_transfer_clear_categories` |
+| `replace_transfer` | При снятии категории массив `accepted_plan.consents` содержит `"clear_categories"`. | `transactions_transfer_clear_categories` |
+| `link_refund` | При снятии категории массив `accepted_plan.consents` содержит `"clear_category"`. | `transactions_link_refund_clear_category` |
+| `confirm_transfer` | Действию принадлежит одна строка `transfer_links`, даже если она завершена или отменена. В `accepted_plan.parameters.transfer_links` ей соответствует единственный элемент. | `transfer_links_confirm_single` |
+
+Upgrade применяет новые проверки к новым действиям. Downgrade восстанавливает проверки `0017`. Оба перехода сохраняют операции, связи и аудит. Следующий запрос под `financeiq_migrator` на ревизии `0018` находит нарушения обеих ревизий, включая уже исправленные или отменённые операции. Перед исправлением отдельной командой с аудитом следует сверить текущее состояние.
 
 ```sql
-SELECT a.user_id, a.id AS action_id, v.violation,
+SELECT a.user_id, a.id AS action_id, a.request_id, v.violation,
        ARRAY(
            SELECT i.transaction_id
            FROM public.financial_action_transactions i
@@ -620,7 +633,7 @@ SELECT a.user_id, a.id AS action_id, v.violation,
        ) AS transfer_link_ids
 FROM public.financial_actions a
 CROSS JOIN LATERAL public.financial_transition_violations(a.user_id, a.id) v
-WHERE a.action_type IN ('link_refund', 'replace_transfer', 'set_kind')
+WHERE a.action_type IN ('confirm_transfer', 'link_refund', 'replace_transfer', 'set_kind')
 ORDER BY a.user_id, a.id, v.violation, v.transaction_id;
 ```
 

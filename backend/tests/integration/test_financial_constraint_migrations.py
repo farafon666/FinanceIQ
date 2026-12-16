@@ -21,10 +21,12 @@ from tests.support.financial import (
     book,
     cancel,
     classify,
+    confirm_transfers_in_one_action,
     confirmation,
     item,
     linked_book,
     transfer,
+    write_transfer_link,
 )
 from tests.support.financial import (
     snapshot as transaction_snapshot,
@@ -405,6 +407,218 @@ def test_new_transition_guards_keep_preexisting_history(
     assert offline_upgrade.returncode == 0, offline_upgrade.stderr
     database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
     assert snapshot(database) == invalid_history
+
+
+async def prepare_category_removal(
+    connection: AsyncConnection, kind: str
+) -> Callable[[AsyncConnection, bool | str | None], Awaitable[UUID]]:
+    debit = await book(connection)
+    credit = await book(connection, ("100.00",), owner=debit.owner)
+    (outgoing,) = debit.facts
+    (incoming,) = credit.facts
+    old_link = (
+        await transfer(connection, debit, outgoing)
+        if kind == "replace_transfer"
+        else None
+    )
+    category = uuid4()
+    await connection.execute(
+        text(
+            "INSERT INTO categories(id,user_id,name,name_key,kind) "
+            "VALUES (:id,:owner,:name,:name,'income')"
+        ),
+        {"id": category, "owner": credit.owner, "name": str(category)},
+    )
+    await classify(
+        connection,
+        credit,
+        incoming,
+        kind="set_category",
+        changes={"category_id": category, "category_origin": "manual"},
+    )
+
+    async def remove(connection: AsyncConnection, consent: bool | str | None) -> UUID:
+        if kind == "link_refund":
+            return await classify(
+                connection,
+                credit,
+                incoming,
+                kind=kind,
+                changes={
+                    "kind": "refund",
+                    "refund_of_transaction_id": outgoing,
+                    "category_id": None,
+                    "category_origin": "none",
+                },
+                consents=["clear_category"] if consent is True else [],
+            )
+        link = uuid4()
+        request = {} if consent is None else {"clear_categories": consent}
+        consents = ["own_accounts"]
+        if kind == "replace_transfer" and consent is True:
+            consents.append("clear_categories")
+        action_id, _ = await action(
+            connection,
+            credit.owner,
+            kind,
+            parameters={
+                "request": request,
+                "transfer_links": [
+                    {
+                        "id": str(link),
+                        "outgoing_transaction_id": str(outgoing),
+                        "incoming_transaction_id": str(incoming),
+                    }
+                ],
+            },
+            result={"transaction_ids": [str(outgoing), str(incoming)]},
+            consents=consents,
+        )
+        if old_link is not None:
+            await connection.execute(
+                text(
+                    "UPDATE transfer_links SET ended_by_action_id=:action WHERE id=:old"
+                ),
+                {"action": action_id, "old": old_link},
+            )
+        await write_transfer_link(
+            connection, credit, action_id, link, outgoing, incoming
+        )
+        return action_id
+
+    return remove
+
+
+@pytest.mark.parametrize(
+    ("kind", "constraint"),
+    [
+        ("confirm_transfer", "transactions_transfer_clear_categories"),
+        ("replace_transfer", "transactions_transfer_clear_categories"),
+        ("link_refund", "transactions_link_refund_clear_category"),
+    ],
+)
+def test_category_removal_requires_recorded_consent(
+    constraint_database: TestPostgres, kind: str, constraint: str
+) -> None:
+    database = constraint_database
+    assert database.alembic("downgrade", "0017").returncode == 0
+
+    async def prepare(
+        connection: AsyncConnection,
+    ) -> Callable[[AsyncConnection, bool | str | None], Awaitable[UUID]]:
+        return await prepare_category_removal(connection, kind)
+
+    legacy = command(database, prepare, runtime=True)
+    new = command(database, prepare, runtime=True)
+
+    async def unconfirmed(connection: AsyncConnection) -> UUID:
+        return await legacy(connection, None)
+
+    legacy_id = command(database, unconfirmed, runtime=True)
+    history = snapshot(database)
+    result = database.alembic("upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    assert snapshot(database) == history
+
+    async def no_consent(connection: AsyncConnection) -> UUID:
+        return await new(connection, None)
+
+    assert_runtime_transition_rejected(database, no_consent, constraint)
+
+    if kind == "confirm_transfer":
+
+        async def false_consent(connection: AsyncConnection) -> UUID:
+            return await new(connection, False)
+
+        async def text_consent(connection: AsyncConnection) -> UUID:
+            return await new(connection, "true")
+
+        for operation in (false_consent, text_consent):
+            assert_runtime_transition_rejected(database, operation, constraint)
+
+    diagnostics = query(
+        database,
+        "SELECT a.id, v.violation FROM public.financial_actions a "
+        "CROSS JOIN LATERAL public.financial_transition_violations(a.user_id,a.id) v",
+    )
+    assert [tuple(row) for row in diagnostics] == [(legacy_id, constraint)]
+
+    async def confirmed(connection: AsyncConnection) -> UUID:
+        return await new(connection, True)
+
+    command(database, confirmed, runtime=True)
+
+
+def assert_runtime_transition_rejected(
+    database: TestPostgres,
+    operation: Callable[[AsyncConnection], Awaitable[UUID]],
+    constraint: str,
+) -> None:
+    before = snapshot(database)
+
+    async def check_immediately(connection: AsyncConnection) -> UUID:
+        result = await operation(connection)
+        await connection.execute(
+            text("SET CONSTRAINTS public.financial_action_transition IMMEDIATE")
+        )
+        return result
+
+    for attempt in (operation, check_immediately):
+        with pytest.raises(DBAPIError) as failure:
+            command(database, attempt, runtime=True)
+        error = failure.value.orig
+        assert error is not None and getattr(error, "sqlstate", None) == "23514"
+        assert getattr(error.__cause__, "constraint_name", None) == constraint
+        assert snapshot(database) == before
+
+
+@pytest.mark.parametrize("write_second", [True, False])
+def test_confirm_transfer_accepts_only_one_link(
+    constraint_database: TestPostgres, write_second: bool
+) -> None:
+    database = constraint_database
+    assert database.alembic("downgrade", "0017").returncode == 0
+    previous_functions = financial_functions(database)
+
+    async def prepare(connection: AsyncConnection) -> tuple[Book, Book]:
+        return await book(connection, ("-100.00", "-50.00")), await book(
+            connection, ("-100.00", "-50.00")
+        )
+
+    legacy, new = command(database, prepare, runtime=True)
+
+    async def legacy_confirmation(connection: AsyncConnection) -> UUID:
+        return await confirm_transfers_in_one_action(
+            connection, legacy, write_second=write_second
+        )
+
+    legacy_id = command(database, legacy_confirmation, runtime=True)
+    history = snapshot(database)
+    result = database.alembic("upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    assert snapshot(database) == history
+
+    async def invalid_confirmation(connection: AsyncConnection) -> UUID:
+        return await confirm_transfers_in_one_action(
+            connection, new, write_second=write_second
+        )
+
+    constraint = "transfer_links_confirm_single"
+    assert_runtime_transition_rejected(database, invalid_confirmation, constraint)
+    diagnostics = query(
+        database,
+        "SELECT a.id, v.violation FROM public.financial_actions a "
+        "CROSS JOIN LATERAL public.financial_transition_violations(a.user_id,a.id) v",
+    )
+    assert [tuple(row) for row in diagnostics] == [(legacy_id, constraint)]
+    assert database.alembic("downgrade", "0017").returncode == 0
+    assert financial_functions(database) == previous_functions
+    assert snapshot(database) == history
+
+    offline_upgrade = database.alembic("upgrade", "0017:head", "--sql")
+    assert offline_upgrade.returncode == 0, offline_upgrade.stderr
+    database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
+    assert snapshot(database) == history
 
 
 @pytest.mark.parametrize("cancelled", [False, True])

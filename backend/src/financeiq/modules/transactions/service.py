@@ -492,9 +492,7 @@ async def confirm_transfer(
                     raise TransferConfirmationConflict
                 links = plan.parameters.get("transfer_links")
                 if not isinstance(links, list) or len(links) != 1:
-                    raise RuntimeError(
-                        "Stored confirmation must contain one transfer link."
-                    )
+                    raise TransferConfirmationConflict
                 saved_link = _ConfirmedTransferLink.model_validate(links[0])
                 return saved_link.confirmation(
                     {

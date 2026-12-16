@@ -31,6 +31,7 @@ from tests.support.financial import (
     book,
     cancel,
     classify,
+    confirm_transfers_in_one_action,
     confirmation,
     snapshot,
     transfer,
@@ -1127,6 +1128,32 @@ async def test_concurrent_kind_changes_apply_one_revision(
             )
             == 2
         )
+
+
+async def test_replay_of_legacy_confirmation_with_multiple_links_returns_conflict(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    runtime_postgres: TestPostgres,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    assert runtime_postgres.alembic("downgrade", "0017").returncode == 0
+    try:
+        async with financial_engine.begin() as connection:
+            value = await book(connection, ("-100.00", "-50.00"), owner=owner)
+            request_id = await confirm_transfers_in_one_action(connection, value)
+    finally:
+        result = runtime_postgres.alembic("upgrade", "head")
+        assert result.returncode == 0, result.stderr
+
+    fact = value.facts[0]
+    async with financial_engine.begin() as connection:
+        before = await snapshot(connection, fact)
+    replay = await confirm_transfer(client, fact, request_id=request_id)
+    assert replay.status_code == 409
+    assert replay.json()["error"]["code"] == "conflict"
+    async with financial_engine.begin() as connection:
+        assert await snapshot(connection, fact) == before
 
 
 @pytest.mark.parametrize(
