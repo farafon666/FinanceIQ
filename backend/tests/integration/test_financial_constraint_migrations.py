@@ -199,6 +199,214 @@ def assert_transition_migration(
             assert financial_functions(database) == previous_functions
 
 
+async def prepare_invalid_transition(
+    connection: AsyncConnection, constraint: str
+) -> Callable[[AsyncConnection], Awaitable[UUID]]:
+    if constraint == "transactions_link_refund_linked":
+        value = await book(connection, ("30.00",))
+        (fact,) = value.facts
+        await classify(connection, value, fact)
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="confirm_unlinked_refund",
+            changes={"kind": "refund", "category_origin": "manual"},
+            consents=["unlinked_refund", "unverified_limit"],
+        )
+
+        async def change_refund(connection: AsyncConnection) -> UUID:
+            return await classify(
+                connection,
+                value,
+                fact,
+                kind="link_refund",
+                changes={
+                    "kind": "income",
+                    "category_origin": "none",
+                    "refund_action_id": None,
+                },
+            )
+
+        return change_refund
+
+    value = await book(connection)
+    (fact,) = value.facts
+    if constraint == "transfer_links_replace_pair":
+        credits = await book(connection, ("100.00",), owner=value.owner)
+        (incoming,) = credits.facts
+        old_link = await transfer(connection, value, fact, incoming)
+
+        async def split_transfer(connection: AsyncConnection) -> UUID:
+            links = [(uuid4(), fact, None), (uuid4(), None, incoming)]
+            action_id, _ = await action(
+                connection,
+                value.owner,
+                "replace_transfer",
+                parameters={
+                    "ended_transfer_link_id": str(old_link),
+                    "transfer_links": [
+                        {
+                            "id": str(link_id),
+                            "outgoing_transaction_id": str(debit) if debit else None,
+                            "incoming_transaction_id": str(credit) if credit else None,
+                        }
+                        for link_id, debit, credit in links
+                    ],
+                },
+                result={"transaction_ids": [str(fact), str(incoming)]},
+                consents=["own_accounts"],
+            )
+            await connection.execute(
+                text(
+                    "UPDATE transfer_links SET ended_by_action_id=:action WHERE id=:id"
+                ),
+                {"action": action_id, "id": old_link},
+            )
+            for link_id, debit, credit in links:
+                await connection.execute(
+                    text(
+                        "INSERT INTO transfer_links(id,user_id,outgoing_transaction_id,"
+                        "incoming_transaction_id,confirmation_action_id) "
+                        "VALUES (:id,:owner,:debit,:credit,:action)"
+                    ),
+                    {
+                        "id": link_id,
+                        "owner": value.owner,
+                        "debit": debit,
+                        "credit": credit,
+                        "action": action_id,
+                    },
+                )
+            for side in (fact, incoming):
+                before = await transaction_snapshot(connection, side)
+                await connection.execute(
+                    text("UPDATE transactions SET last_action_id=:action WHERE id=:id"),
+                    {"action": action_id, "id": side},
+                )
+                await item(connection, value.owner, action_id, side, before)
+            return action_id
+
+        return split_transfer
+
+    category, rule = uuid4(), uuid4()
+    await connection.execute(
+        text(
+            "INSERT INTO categories(id,user_id,name,name_key,kind) "
+            "VALUES (:id,:owner,'Synthetic','synthetic','expense')"
+        ),
+        {"id": category, "owner": value.owner},
+    )
+    if constraint == "transactions_set_kind_clear_category":
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="set_category",
+            changes={"category_id": category, "category_origin": "manual"},
+        )
+        changes: dict[str, object] = {
+            "kind": "unclassified",
+            "category_id": None,
+            "category_origin": "none",
+        }
+    else:
+        await classify(connection, value, fact)
+        await connection.execute(
+            text(
+                "INSERT INTO categorization_rules(id,user_id,category_id,pattern,priority) "
+                "VALUES (:id,:owner,:category,'x',10)"
+            ),
+            {"id": rule, "owner": value.owner, "category": category},
+        )
+        changes = {
+            "kind": "expense",
+            "category_id": category,
+            "category_origin": "rule",
+            "categorization_rule_id": rule,
+        }
+
+    async def change_kind(connection: AsyncConnection) -> UUID:
+        before = await transaction_snapshot(connection, fact)
+        return await classify(
+            connection,
+            value,
+            fact,
+            changes=changes,
+            parameters={
+                "transaction_id": str(fact),
+                "kind": changes["kind"],
+                "expected_revision": before["revision"],
+                "clear_category": False,
+            },
+        )
+
+    return change_kind
+
+
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        "transactions_link_refund_linked",
+        "transfer_links_replace_pair",
+        "transactions_set_kind_clear_category",
+        "transactions_set_kind_preserve_category",
+    ],
+)
+def test_new_transition_guards_keep_preexisting_history(
+    constraint_database: TestPostgres, constraint: str
+) -> None:
+    database = constraint_database
+    assert database.alembic("downgrade", "0016").returncode == 0
+    previous_functions = financial_functions(database)
+
+    async def prepare(
+        connection: AsyncConnection,
+    ) -> Callable[[AsyncConnection], Awaitable[UUID]]:
+        return await prepare_invalid_transition(connection, constraint)
+
+    legacy = command(database, prepare, runtime=True)
+    new = command(database, prepare, runtime=True)
+    previous_history = snapshot(database)
+    legacy_id = command(database, legacy, runtime=True)
+    invalid_history = snapshot(database)
+    assert invalid_history != previous_history
+
+    result = database.alembic("upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    assert snapshot(database) == invalid_history
+
+    async def check_immediately(connection: AsyncConnection) -> UUID:
+        await connection.execute(
+            text("SET CONSTRAINTS public.financial_action_transition IMMEDIATE")
+        )
+        return await new(connection)
+
+    for operation in (new, check_immediately):
+        with pytest.raises(DBAPIError) as failure:
+            command(database, operation, runtime=True)
+        error = failure.value.orig
+        assert error is not None and getattr(error, "sqlstate", None) == "23514"
+        assert getattr(error.__cause__, "constraint_name", None) == constraint
+        assert snapshot(database) == invalid_history
+
+    diagnostics = query(
+        database,
+        "SELECT a.id, v.violation FROM public.financial_actions a "
+        "CROSS JOIN LATERAL public.financial_transition_violations(a.user_id,a.id) v",
+    )
+    assert [tuple(row) for row in diagnostics] == [(legacy_id, constraint)]
+
+    assert database.alembic("downgrade", "0016").returncode == 0
+    assert financial_functions(database) == previous_functions
+    assert snapshot(database) == invalid_history
+
+    offline_upgrade = database.alembic("upgrade", "0016:head", "--sql")
+    assert offline_upgrade.returncode == 0, offline_upgrade.stderr
+    database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
+    assert snapshot(database) == invalid_history
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_set_category_cannot_overwrite_manual_removal_with_a_rule(
     constraint_database: TestPostgres, cancelled: bool
@@ -879,6 +1087,7 @@ def test_head_metadata_trigger_timing_and_restricted_functions(
         "financial_import_event",
         "financial_confirmation_event",
         "financial_action_event",
+        "financial_action_transition",
         "financial_account_event",
         "financial_rule_event",
     } <= deferred

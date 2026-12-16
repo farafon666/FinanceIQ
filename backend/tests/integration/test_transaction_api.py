@@ -991,6 +991,19 @@ async def test_kind_change_persists_audit_and_replays_the_original_result(
         )
         assert invariants.one() == (1, None, None, value.movements[0], ordinary_kind)
 
+    recategorized = await change_category(
+        client,
+        fact,
+        str(category_id) if category_id is not None else None,
+        restored.json()["revision"],
+    )
+    assert recategorized.status_code == 200
+    assert recategorized.json()["category_id"] == (
+        str(category_id) if category_id is not None else None
+    )
+    assert recategorized.json()["category_origin"] == "manual"
+    assert recategorized.json()["revision"] == restored.json()["revision"] + 1
+
     replayed = await change_kind(
         client,
         fact,

@@ -390,6 +390,10 @@
 
 Полный `pytest tests -q --tb=short -p no:cacheprovider` с PostgreSQL 18.7 и Docker Compose дал **1229 passed, 155 subtests passed**. Прошли `alembic check`, Ruff format/check, строгий mypy и `pip check`. Сохранилось предупреждение Starlette об использовании HTTPX в TestClient.
 
+**Исправления 6.4–6.5, 6.7 и 6.8 (2026-12-16).** Ревизия `0017` требует связанный возврат при `link_refund`, одну полную пару при `replace_transfer` и соблюдение контракта категории при `set_kind`. На PostgreSQL 18.7 под `financeiq_runtime` подтверждены четыре успешных `COMMIT` на `0016`, отказ с `23514` и полный откат тех же команд на `0017`. Проверены досрочный запуск ограничений, сохранение истории при upgrade и downgrade и поиск прежних нарушений по аудиту. [Гарантии схемы и диагностический запрос](DATABASE_SCHEMA.md#811-результат-финансового-действия-в-0017)
+
+Полный `pytest tests -q --tb=short -p no:cacheprovider` с PostgreSQL 18.7 и Docker Compose дал **1233 passed, 155 subtests passed**. Прошли `alembic check`, Ruff format/check, строгий mypy и `pip check`. Сохранилось предупреждение Starlette об использовании HTTPX в TestClient.
+
 **Критерий готовности:** финансовые операции и связи проходят единые сервисные и DB-проверки. Переводы исключаются из доходов/расходов, возврат не становится доходом автоматически, ручной выбор категории сохраняется.
 
 ## Этап 7. Реализовать управляемый импорт Money Manager XLSX

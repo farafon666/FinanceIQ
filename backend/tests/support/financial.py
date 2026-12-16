@@ -439,6 +439,7 @@ async def classify(
     kind: str = "set_kind",
     changes: dict[str, object] | None = None,
     consents: list[str] | None = None,
+    parameters: dict[str, object] | None = None,
 ) -> UUID:
     before = await snapshot(connection, fact)
     changes = changes or {"kind": "unclassified"}
@@ -452,6 +453,7 @@ async def classify(
         identity=identity,
         result={"transaction_ids": [str(fact)]},
         consents=consents,
+        parameters=parameters,
     )
     await connection.execute(
         text(

@@ -589,6 +589,41 @@ WHERE fact.cancelled_by_id IS NULL AND fact.kind = 'refund'
 
 Владелец исправляет операцию отдельной командой с аудитом. Для категории нужно подтвердить ручной выбор, включая «Без категории». Для исключённой стороны перевода следует выбрать `unclassified`, явно подтвердить снятие категории при необходимости и предварительно урегулировать зависимые возвраты. У несвязанного возврата следует отозвать подтверждение и при необходимости снова подтвердить его из `unclassified`. После исправлений повторяют `upgrade`. Downgrade `0016 → 0015` удаляет триггер и его функцию с сохранением строк и аудита. [Ручная категория и финансовые связи](API_CONVENTIONS.md#81-ручная-категория-операции)
 
+### 8.11. Результат финансового действия в `0017`
+
+Отложенные триггеры `financial_action_transition` срабатывают на записи аудита и изменения связей. Они проверяют снимки перехода и все связи замены по владельцу и ID действия. По умолчанию проверки выполняются при `COMMIT`. При нарушении PostgreSQL возвращает SQLSTATE `23514` и диагностическое имя из таблицы.
+
+| Действие | Требование | Диагностическое имя |
+| --- | --- | --- |
+| `link_refund` | Результат имеет тип `refund` и ссылку на оригинал. Для выбора нового типа сначала требуется `unlink_refund`. | `transactions_link_refund_linked` |
+| `replace_transfer` | Одна прежняя связь завершена, создана одна полная пара с одной сохранённой стороной. Исключённая сторона переходит в `unclassified`. | `transfer_links_replace_pair` |
+| `set_kind` | Для перехода в `unclassified` с назначенной категорией `accepted_plan.parameters.clear_category` содержит JSON boolean `true`. | `transactions_set_kind_clear_category` |
+| `set_kind` | При выходе из `unclassified` категория, её происхождение и ссылка на правило сохраняют исходные значения. Категорию можно выбрать отдельным `set_category`. | `transactions_set_kind_preserve_category` |
+
+Upgrade устанавливает проверки для новых действий и сохраняет всю историю. Следующий запрос от `financeiq_migrator` находит ранее записанные нарушения. Он показывает затронутые UUID, включая уже исправленные или отменённые операции. Перед исправлением отдельной командой с аудитом следует сверить текущее состояние. Downgrade до `0016` удаляет триггеры и их функции с сохранением данных и аудита.
+
+```sql
+SELECT a.user_id, a.id AS action_id, v.violation,
+       ARRAY(
+           SELECT i.transaction_id
+           FROM public.financial_action_transactions i
+           WHERE i.user_id = a.user_id AND i.action_id = a.id
+             AND (v.transaction_id IS NULL OR i.transaction_id = v.transaction_id)
+           ORDER BY i.transaction_id
+       ) AS transaction_ids,
+       ARRAY(
+           SELECT l.id
+           FROM public.transfer_links l
+           WHERE l.user_id = a.user_id
+             AND (l.confirmation_action_id = a.id OR l.ended_by_action_id = a.id)
+           ORDER BY l.id
+       ) AS transfer_link_ids
+FROM public.financial_actions a
+CROSS JOIN LATERAL public.financial_transition_violations(a.user_id, a.id) v
+WHERE a.action_type IN ('link_refund', 'replace_transfer', 'set_kind')
+ORDER BY a.user_id, a.id, v.violation, v.transaction_id;
+```
+
 ## 9. Изоляция и хранение
 
 user_id берется из сессии, все SELECT/UPDATE/списки/JOIN scoped; чужой ID не раскрывает существование ресурса. Составные FK защищают запись, **не произвольный SELECT**. RLS первоначально не используется (D-03). Финансовые значения, исходные поля и причины не выводятся в технические логи/SQL-ошибки клиенту.
