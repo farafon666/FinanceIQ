@@ -446,6 +446,26 @@ async def classify(
     identity = uuid4()
     if changes.get("kind") == "refund":
         changes = changes | {"refund_action_id": identity}
+    if parameters is None and kind == "set_category":
+        category = changes.get("category_id", before["category_id"])
+        parameters = {
+            "transaction_id": str(fact),
+            "category_id": str(category) if category is not None else None,
+            "expected_revision": before["revision"],
+        }
+    elif parameters is None and kind == "link_refund":
+        original = changes.get("refund_of_transaction_id")
+        original_id = str(original) if original is not None else None
+        parameters = {
+            "request": {
+                "transaction_id": str(fact),
+                "choice": {"operation": "link", "original_transaction_id": original_id},
+            },
+            "effects": {
+                "id": str(fact),
+                "after": {"refund_of_transaction_id": original_id},
+            },
+        }
     await action(
         connection,
         value.owner,

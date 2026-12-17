@@ -613,7 +613,19 @@ Upgrade устанавливает проверки для новых дейст
 | `link_refund` | При снятии категории массив `accepted_plan.consents` содержит `"clear_category"`. | `transactions_link_refund_clear_category` |
 | `confirm_transfer` | Действию принадлежит одна строка `transfer_links`, даже если она завершена или отменена. В `accepted_plan.parameters.transfer_links` ей соответствует единственный элемент. | `transfer_links_confirm_single` |
 
-Upgrade применяет новые проверки к новым действиям. Downgrade восстанавливает проверки `0017`. Оба перехода сохраняют операции, связи и аудит. Следующий запрос под `financeiq_migrator` на ревизии `0018` находит нарушения обеих ревизий, включая уже исправленные или отменённые операции. Перед исправлением отдельной командой с аудитом следует сверить текущее состояние.
+Upgrade применяет новые проверки к новым действиям. Downgrade восстанавливает проверки `0017`. Оба перехода сохраняют операции, связи и аудит. Нарушения ревизий `0017` и `0018` доступны через [диагностический запрос](#813-соответствие-результата-подтверждённому-плану-в-0019).
+
+### 8.13. Соответствие результата подтверждённому плану в `0019`
+
+Отложенные триггеры `financial_action_transition` сверяют `accepted_plan.parameters` с аудитом действия и записями связей того же владельца. Триггер аудита также срабатывает на изменении прямой категории, её происхождения или ссылки на правило. Нарушение даёт SQLSTATE `23514` и откатывает команду целиком.
+
+| Действие | Требование | Диагностическое имя |
+| --- | --- | --- |
+| `set_category` | `transaction_id` и `category_id` совпадают с операцией и снимком после изменения. Снятие категории требует явного JSON `null`. | `transactions_set_category_plan` |
+| `link_refund` | `request.transaction_id` и `effects.id` указывают на операцию из аудита. Выбранный `request.choice.original_transaction_id` и `effects.after.refund_of_transaction_id` совпадают с оригиналом в снимке после изменения. | `transactions_link_refund_plan` |
+| `unlink_transfer` | Действие завершает ровно одну связь с ID из `ended_transfer_link_id`. `transfer_links` является пустым массивом. Аудит охватывает все имеющиеся стороны этой связи и переводит их в `unclassified`. | `transfer_links_unlink_plan` |
+
+Upgrade включает проверки для новых действий. Downgrade восстанавливает проверки `0018`. Оба перехода сохраняют операции, связи и аудит. Запрос под `financeiq_migrator` находит сохранённые нарушения ревизий `0017`–`0019`, включая уже исправленные или отменённые операции. Перед исправлением отдельной командой с аудитом следует сверить текущее состояние.
 
 ```sql
 SELECT a.user_id, a.id AS action_id, a.request_id, v.violation,
@@ -633,7 +645,8 @@ SELECT a.user_id, a.id AS action_id, a.request_id, v.violation,
        ) AS transfer_link_ids
 FROM public.financial_actions a
 CROSS JOIN LATERAL public.financial_transition_violations(a.user_id, a.id) v
-WHERE a.action_type IN ('confirm_transfer', 'link_refund', 'replace_transfer', 'set_kind')
+WHERE a.action_type IN ('confirm_transfer', 'link_refund', 'replace_transfer',
+                        'set_category', 'set_kind', 'unlink_transfer')
 ORDER BY a.user_id, a.id, v.violation, v.transaction_id;
 ```
 

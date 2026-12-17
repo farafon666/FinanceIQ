@@ -262,7 +262,7 @@ class ComposeIntegrationTests(unittest.TestCase):
         current = self.compose(
             "run", "--rm", "--no-deps", "migrate", "migrate", "current"
         )
-        self.assertIn("0018 (head)", current.stdout)
+        self.assertIn("0019 (head)", current.stdout)
         self.compose("run", "--rm", "--no-deps", "migrate", "migrate", "check")
 
         for service, targets in (
@@ -293,9 +293,14 @@ class ComposeIntegrationTests(unittest.TestCase):
             "assert not Path('/run/secrets/migrator_password').exists(); "
             "assert not Path('/run/secrets/postgres_password').exists()",
         )
-        self.sql(
-            "CREATE TABLE public.compose_probe (value integer); INSERT INTO public.compose_probe VALUES (17)"
-        )
+        # Keep the counter outside the cleanup window during container recreation.
+        self.sql("""
+            CREATE TABLE public.compose_probe (value integer);
+            INSERT INTO public.compose_probe VALUES (17);
+            INSERT INTO public.auth_rate_limits (scope, key_digest, window_start, attempt_count)
+            VALUES ('login_ip', decode(repeat('00', 32), 'hex'),
+                    clock_timestamp() + interval '1 day', 2);
+        """)
         self.up()
         self.compose(
             "up", "--force-recreate", "--wait", "--wait-timeout", "180", timeout=240
@@ -304,7 +309,13 @@ class ComposeIntegrationTests(unittest.TestCase):
         self.assertEqual(
             self.sql("SELECT count(*) FROM auth_sessions WHERE revoked_at IS NULL"), "1"
         )
-        self.assertEqual(self.sql("SELECT count(*) FROM auth_rate_limits"), "3")
+        self.assertEqual(
+            self.sql(
+                "SELECT attempt_count FROM auth_rate_limits "
+                "WHERE scope='login_ip' AND key_digest=decode(repeat('00', 32), 'hex')"
+            ),
+            "2",
+        )
         self.compose("down")
         self.up()
         self.assertEqual(self.sql("SELECT value FROM public.compose_probe"), "17")

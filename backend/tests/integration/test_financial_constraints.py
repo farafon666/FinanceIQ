@@ -929,6 +929,10 @@ async def test_unlinking_full_pair_requires_both_unclassified_with_new_audit(
             connection,
             first.owner,
             "unlink_transfer",
+            parameters={
+                "ended_transfer_link_id": str(link),
+                "transfer_links": [],
+            },
             result={"transaction_ids": [str(side) for side in sides]},
         )
         await connection.execute(

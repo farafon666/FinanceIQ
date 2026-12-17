@@ -621,6 +621,236 @@ def test_confirm_transfer_accepts_only_one_link(
     assert snapshot(database) == history
 
 
+async def prepare_category_selection(
+    connection: AsyncConnection, case: str
+) -> Callable[[AsyncConnection, bool], Awaitable[UUID]]:
+    value = await book(connection, ("-100.00", "-50.00"))
+    fact, other_fact = value.facts
+    selected, other_category = uuid4(), uuid4()
+    for category in (selected, other_category):
+        await connection.execute(
+            text(
+                "INSERT INTO categories(id,user_id,name,name_key,kind) "
+                "VALUES (:id,:owner,:name,:name,'expense')"
+            ),
+            {"id": category, "owner": value.owner, "name": str(category)},
+        )
+    if case in ("keep_category", "unexpected_removal"):
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="set_category",
+            changes={"category_id": other_category, "category_origin": "manual"},
+        )
+
+    async def write(connection: AsyncConnection, matches: bool) -> UUID:
+        planned_category = (
+            None if case in ("keep_category", "missing_category") else selected
+        )
+        actual = planned_category
+        if not matches:
+            if case in ("wrong_category", "keep_category"):
+                actual = other_category if case == "wrong_category" else selected
+            elif case == "unexpected_removal":
+                actual = None
+        before = await transaction_snapshot(connection, fact)
+        parameters: dict[str, object] = {
+            "transaction_id": str(
+                other_fact if not matches and case == "target" else fact
+            ),
+            "expected_revision": before["revision"],
+        }
+        if matches or case != "missing_category":
+            parameters["category_id"] = (
+                str(planned_category) if planned_category else None
+            )
+        return await classify(
+            connection,
+            value,
+            fact,
+            kind="set_category",
+            changes={"category_id": actual, "category_origin": "manual"},
+            parameters=parameters,
+        )
+
+    return write
+
+
+async def prepare_refund_selection(
+    connection: AsyncConnection, case: str
+) -> Callable[[AsyncConnection, bool], Awaitable[UUID]]:
+    value = await book(connection, ("-100.00", "-100.00", "-100.00", "30.00"))
+    previous, selected, other_original, fact = value.facts
+    if case == "replacement":
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="link_refund",
+            changes={"kind": "refund", "refund_of_transaction_id": previous},
+        )
+
+    async def write(connection: AsyncConnection, matches: bool) -> UUID:
+        actual = selected if matches or case == "effects" else other_original
+        preview = other_original if not matches and case == "effects" else selected
+        return await classify(
+            connection,
+            value,
+            fact,
+            kind="link_refund",
+            changes={"kind": "refund", "refund_of_transaction_id": actual},
+            parameters={
+                "request": {
+                    "transaction_id": str(fact),
+                    "choice": {
+                        "operation": "link",
+                        "original_transaction_id": str(selected),
+                    },
+                },
+                "effects": {
+                    "id": str(fact),
+                    "after": {"refund_of_transaction_id": str(preview)},
+                },
+            },
+        )
+
+    return write
+
+
+async def prepare_transfer_selection(
+    connection: AsyncConnection, case: str
+) -> Callable[[AsyncConnection, bool], Awaitable[UUID]]:
+    value = await book(connection, ("-100.00", "-50.00"))
+    first, second = value.facts
+    first_link = await transfer(connection, value, first)
+    second_link = await transfer(connection, value, second)
+
+    async def write(connection: AsyncConnection, matches: bool) -> UUID:
+        completed = [(first_link, first)]
+        if not matches and case in ("multiple", "after_constraint_check"):
+            completed.append((second_link, second))
+        elif not matches and case == "wrong_link":
+            completed = [(second_link, second)]
+        identity, _ = await action(
+            connection,
+            value.owner,
+            "unlink_transfer",
+            parameters={
+                "ended_transfer_link_id": str(first_link),
+                "transfer_links": [str(uuid4())]
+                if not matches and case == "planned_new_link"
+                else [],
+            },
+            result={"transaction_ids": [str(side) for _, side in completed]},
+        )
+        for link, side in completed:
+            before = await transaction_snapshot(connection, side)
+            await connection.execute(
+                text(
+                    "UPDATE transfer_links SET ended_by_action_id=:action WHERE id=:id"
+                ),
+                {"id": link, "action": identity},
+            )
+            await connection.execute(
+                text(
+                    "UPDATE transactions SET kind='unclassified',last_action_id=:action WHERE id=:id"
+                ),
+                {"id": side, "action": identity},
+            )
+            await item(connection, value.owner, identity, side, before)
+            if case == "after_constraint_check" and link == first_link:
+                await connection.execute(
+                    text("SET CONSTRAINTS public.financial_action_transition IMMEDIATE")
+                )
+        return identity
+
+    return write
+
+
+@pytest.mark.parametrize(
+    ("prepare", "case", "constraint"),
+    [
+        *(
+            (prepare_category_selection, case, "transactions_set_category_plan")
+            for case in (
+                "wrong_category",
+                "keep_category",
+                "unexpected_removal",
+                "missing_category",
+                "target",
+            )
+        ),
+        *(
+            (prepare_refund_selection, case, "transactions_link_refund_plan")
+            for case in ("initial_link", "replacement", "effects")
+        ),
+        *(
+            (prepare_transfer_selection, case, "transfer_links_unlink_plan")
+            for case in (
+                "wrong_link",
+                "multiple",
+                "after_constraint_check",
+                "planned_new_link",
+            )
+        ),
+    ],
+)
+def test_financial_actions_match_their_accepted_plan(
+    constraint_database: TestPostgres,
+    prepare: Callable[
+        [AsyncConnection, str],
+        Awaitable[Callable[[AsyncConnection, bool], Awaitable[UUID]]],
+    ],
+    case: str,
+    constraint: str,
+) -> None:
+    database = constraint_database
+    assert database.alembic("downgrade", "0018").returncode == 0
+    previous_functions = financial_functions(database)
+
+    async def seed(
+        connection: AsyncConnection,
+    ) -> Callable[[AsyncConnection, bool], Awaitable[UUID]]:
+        return await prepare(connection, case)
+
+    legacy = command(database, seed, runtime=True)
+    current = command(database, seed, runtime=True)
+
+    async def legacy_mismatch(connection: AsyncConnection) -> UUID:
+        return await legacy(connection, False)
+
+    legacy_id = command(database, legacy_mismatch, runtime=True)
+    history = snapshot(database)
+    result = database.alembic("upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    assert snapshot(database) == history
+
+    async def new_mismatch(connection: AsyncConnection) -> UUID:
+        return await current(connection, False)
+
+    assert_runtime_transition_rejected(database, new_mismatch, constraint)
+
+    async def matching_plan(connection: AsyncConnection) -> UUID:
+        return await current(connection, True)
+
+    command(database, matching_plan, runtime=True)
+    diagnostics = query(
+        database,
+        "SELECT a.id, v.violation FROM public.financial_actions a "
+        "CROSS JOIN LATERAL public.financial_transition_violations(a.user_id,a.id) v",
+    )
+    assert [tuple(row) for row in diagnostics] == [(legacy_id, constraint)]
+
+    history = snapshot(database)
+    assert database.alembic("downgrade", "0018").returncode == 0
+    assert financial_functions(database) == previous_functions
+    offline_upgrade = database.alembic("upgrade", "0018:head", "--sql")
+    assert offline_upgrade.returncode == 0, offline_upgrade.stderr
+    database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
+    assert snapshot(database) == history
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_set_category_cannot_overwrite_manual_removal_with_a_rule(
     constraint_database: TestPostgres, cancelled: bool
