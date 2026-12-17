@@ -24,6 +24,7 @@ from tests.support.financial import (
     linked_book,
     snapshot,
     transfer,
+    transfer_change_parameters,
 )
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
@@ -929,10 +930,9 @@ async def test_unlinking_full_pair_requires_both_unclassified_with_new_audit(
             connection,
             first.owner,
             "unlink_transfer",
-            parameters={
-                "ended_transfer_link_id": str(link),
-                "transfer_links": [],
-            },
+            parameters=await transfer_change_parameters(
+                connection, link, first.facts[0]
+            ),
             result={"transaction_ids": [str(side) for side in sides]},
         )
         await connection.execute(
@@ -1203,6 +1203,12 @@ async def test_orm_expires_server_revision_after_update(
             connection,
             value.owner,
             "set_kind",
+            parameters={
+                "transaction_id": str(fact.id),
+                "kind": "unclassified",
+                "expected_revision": before["revision"],
+                "clear_category": False,
+            },
             result={"transaction_ids": [str(fact.id)]},
         )
         fact.kind = "unclassified"
@@ -1239,15 +1245,9 @@ async def test_replacing_single_transfer_with_pair_preserves_both_versions(
             first.owner,
             "replace_transfer",
             identity=identity,
-            parameters={
-                "transfer_links": [
-                    {
-                        "id": str(new_link),
-                        "outgoing_transaction_id": str(sides[0]),
-                        "incoming_transaction_id": str(sides[1]),
-                    }
-                ]
-            },
+            parameters=await transfer_change_parameters(
+                connection, old_link, *sides, new_link
+            ),
             result={"transaction_ids": [str(side) for side in sides]},
             consents=["own_accounts"],
         )

@@ -431,6 +431,91 @@ async def accept_book(
     )
 
 
+async def refund_parameters(
+    connection: AsyncConnection,
+    fact: UUID,
+    kind: str,
+    changes: dict[str, object],
+) -> dict[str, object]:
+    async def summary(identity: object) -> dict[str, object] | None:
+        if identity is None:
+            return None
+        row = (
+            await connection.execute(
+                text(
+                    "SELECT account_id,occurred_on,amount,revision FROM transactions WHERE id=:id"
+                ),
+                {"id": UUID(str(identity))},
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        return {
+            "id": str(identity),
+            "account_id": str(row.account_id),
+            "occurred_on": str(row.occurred_on),
+            "amount": str(row.amount),
+            "revision": row.revision,
+            "available_amount": str(abs(row.amount)),
+        }
+
+    def classification(state: dict[str, object]) -> dict[str, object]:
+        return {
+            "kind": state["kind"],
+            "category_origin": state["category_origin"],
+            "refund_warning": "unverified_limit"
+            if state["kind"] == "refund" and state["refund_of_transaction_id"] is None
+            else None,
+        } | {
+            key: str(state[key]) if state[key] is not None else None
+            for key in (
+                "category_id",
+                "refund_of_transaction_id",
+                "categorization_rule_id",
+            )
+        }
+
+    before = await snapshot(connection, fact)
+    after = before | changes
+    original = after["refund_of_transaction_id"]
+    choice: dict[str, object]
+    if kind == "link_refund":
+        choice = {"operation": "link", "original_transaction_id": str(original)}
+        inherited = await connection.scalar(
+            text("SELECT category_id FROM transactions WHERE id=:id"), {"id": original}
+        )
+        after |= {"category_origin": "inherited", "category_id": inherited}
+    elif kind == "unlink_refund":
+        choice = {"operation": "unlink"}
+    else:
+        choice = {
+            "operation": "confirm_unlinked",
+            "category_id": classification(after)["category_id"],
+        }
+    account, occurred_on, amount = (
+        await connection.execute(
+            text("SELECT account_id,occurred_on,amount FROM transactions WHERE id=:id"),
+            {"id": fact},
+        )
+    ).one()
+    return {
+        "request": {"transaction_id": str(fact), "choice": choice},
+        "effects": {
+            "id": str(fact),
+            "revision": before["revision"],
+            "account_id": str(account),
+            "occurred_on": str(occurred_on),
+            "amount": str(amount),
+            "before": classification(before),
+            "after": classification(after),
+            "current_original": await summary(before["refund_of_transaction_id"]),
+            "proposed_original": await summary(original),
+            "required_consents": [],
+        },
+        "historical_original": None,
+    }
+
+
 async def classify(
     connection: AsyncConnection,
     value: Book,
@@ -453,19 +538,19 @@ async def classify(
             "category_id": str(category) if category is not None else None,
             "expected_revision": before["revision"],
         }
-    elif parameters is None and kind == "link_refund":
-        original = changes.get("refund_of_transaction_id")
-        original_id = str(original) if original is not None else None
+    elif parameters is None and kind == "set_kind":
         parameters = {
-            "request": {
-                "transaction_id": str(fact),
-                "choice": {"operation": "link", "original_transaction_id": original_id},
-            },
-            "effects": {
-                "id": str(fact),
-                "after": {"refund_of_transaction_id": original_id},
-            },
+            "transaction_id": str(fact),
+            "expected_revision": before["revision"],
+            "kind": changes.get("kind", before["kind"]),
+            "clear_category": False,
         }
+    elif parameters is None and kind in (
+        "link_refund",
+        "unlink_refund",
+        "confirm_unlinked_refund",
+    ):
+        parameters = await refund_parameters(connection, fact, kind, changes)
     await action(
         connection,
         value.owner,
@@ -498,22 +583,37 @@ async def transfer(
 ) -> UUID:
     identity, action_id = uuid4(), uuid4()
     sides = [side for side in (outgoing, incoming) if side is not None]
-    await action(
-        connection,
-        value.owner,
-        "confirm_transfer",
-        identity=action_id,
-        parameters=parameters_override
-        if parameters_override is not None
-        else {
+    if parameters_override is None:
+        primary, *others = sides
+        primary_state = await snapshot(connection, primary)
+        counterpart = None
+        if others:
+            other_state = await snapshot(connection, others[0])
+            counterpart = {
+                "transaction_id": str(others[0]),
+                "expected_revision": other_state["revision"],
+            }
+        parameters_override = {
+            "request": {
+                "transaction_id": str(primary),
+                "expected_revision": primary_state["revision"],
+                "counterpart": counterpart,
+                "clear_categories": False,
+            },
             "transfer_links": [
                 {
                     "id": str(identity),
                     "outgoing_transaction_id": str(outgoing) if outgoing else None,
                     "incoming_transaction_id": str(incoming) if incoming else None,
                 }
-            ]
-        },
+            ],
+        }
+    await action(
+        connection,
+        value.owner,
+        "confirm_transfer",
+        identity=action_id,
+        parameters=parameters_override,
         result={"transaction_ids": [str(side) for side in sides]},
         consents=["own_accounts"] if consents is None else consents,
     )
@@ -556,6 +656,87 @@ async def write_transfer_link(
             {"id": side, "action": action_id},
         )
         await item(connection, value.owner, action_id, side, before)
+
+
+async def transfer_change_parameters(
+    connection: AsyncConnection,
+    old_link_id: UUID,
+    target: UUID,
+    counterpart: UUID | None = None,
+    new_link_id: UUID | None = None,
+) -> dict[str, object]:
+    outgoing, incoming = (
+        await connection.execute(
+            text(
+                "SELECT outgoing_transaction_id,incoming_transaction_id FROM transfer_links WHERE id=:id"
+            ),
+            {"id": old_link_id},
+        )
+    ).one()
+
+    def link(
+        identity: UUID, debit: UUID | None, credit: UUID | None
+    ) -> dict[str, str | None]:
+        return {
+            "id": str(identity),
+            "outgoing_transaction_id": str(debit) if debit else None,
+            "incoming_transaction_id": str(credit) if credit else None,
+        }
+
+    proposed_outgoing, proposed_incoming = None, None
+    links: list[dict[str, str | None]] = []
+    if new_link_id is not None:
+        proposed_outgoing, proposed_incoming = (
+            (target, counterpart) if target == outgoing else (counterpart, target)
+        )
+        links.append(link(new_link_id, proposed_outgoing, proposed_incoming))
+    affected = []
+    for identity in sorted(
+        {side for side in (outgoing, incoming, counterpart) if side is not None}
+    ):
+        row = (
+            await connection.execute(
+                text(
+                    "SELECT account_id,occurred_on,amount,revision,kind,category_id FROM transactions WHERE id=:id"
+                ),
+                {"id": identity},
+            )
+        ).one()
+        affected.append(
+            {
+                "id": str(identity),
+                "revision": row.revision,
+                "account_id": str(row.account_id),
+                "occurred_on": str(row.occurred_on),
+                "amount": str(row.amount),
+                "before_kind": row.kind,
+                "after_kind": "transfer"
+                if identity in (proposed_outgoing, proposed_incoming)
+                else "unclassified",
+                "before_category_id": str(row.category_id) if row.category_id else None,
+                "after_category_id": None,
+            }
+        )
+    return {
+        "ended_transfer_link_id": str(old_link_id),
+        "transfer_links": links,
+        "request": {
+            "transaction_id": str(target),
+            "counterpart_transaction_id": str(counterpart) if counterpart else None,
+            "own_accounts": counterpart is not None,
+            "clear_categories": False,
+        },
+        "effects": {
+            "ended_link": link(old_link_id, outgoing, incoming),
+            "proposed_outgoing_id": str(proposed_outgoing)
+            if proposed_outgoing
+            else None,
+            "proposed_incoming_id": str(proposed_incoming)
+            if proposed_incoming
+            else None,
+            "affected": affected,
+        },
+    }
 
 
 async def confirm_transfers_in_one_action(

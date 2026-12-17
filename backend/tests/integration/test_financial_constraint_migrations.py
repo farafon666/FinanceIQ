@@ -25,7 +25,9 @@ from tests.support.financial import (
     confirmation,
     item,
     linked_book,
+    refund_parameters,
     transfer,
+    transfer_change_parameters,
     write_transfer_link,
 )
 from tests.support.financial import (
@@ -374,7 +376,7 @@ def test_new_transition_guards_keep_preexisting_history(
     invalid_history = snapshot(database)
     assert invalid_history != previous_history
 
-    result = database.alembic("upgrade", "head")
+    result = database.alembic("upgrade", "0017")
     assert result.returncode == 0, result.stderr
     assert snapshot(database) == invalid_history
 
@@ -403,7 +405,7 @@ def test_new_transition_guards_keep_preexisting_history(
     assert financial_functions(database) == previous_functions
     assert snapshot(database) == invalid_history
 
-    offline_upgrade = database.alembic("upgrade", "0016:head", "--sql")
+    offline_upgrade = database.alembic("upgrade", "0016:0017", "--sql")
     assert offline_upgrade.returncode == 0, offline_upgrade.stderr
     database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
     assert snapshot(database) == invalid_history
@@ -516,7 +518,7 @@ def test_category_removal_requires_recorded_consent(
 
     legacy_id = command(database, unconfirmed, runtime=True)
     history = snapshot(database)
-    result = database.alembic("upgrade", "head")
+    result = database.alembic("upgrade", "0018")
     assert result.returncode == 0, result.stderr
     assert snapshot(database) == history
 
@@ -572,6 +574,394 @@ def assert_runtime_transition_rejected(
         assert snapshot(database) == before
 
 
+def test_set_kind_plan_rejects_stale_revision(
+    constraint_database: TestPostgres,
+) -> None:
+    database = constraint_database
+    assert database.alembic("downgrade", "0019").returncode == 0
+    previous_functions = financial_functions(database)
+
+    async def prepare(connection: AsyncConnection) -> tuple[Book, Book]:
+        legacy = await book(connection)
+        current = await book(connection)
+        for value in (legacy, current):
+            await classify(connection, value, value.facts[0])
+        return legacy, current
+
+    legacy, current = command(database, prepare, runtime=True)
+
+    async def change(connection: AsyncConnection, value: Book, revision: int) -> UUID:
+        fact = value.facts[0]
+        return await classify(
+            connection,
+            value,
+            fact,
+            changes={"kind": "expense"},
+            parameters={
+                "transaction_id": str(fact),
+                "kind": "expense",
+                "expected_revision": revision,
+                "clear_category": False,
+            },
+        )
+
+    async def stale_legacy(connection: AsyncConnection) -> UUID:
+        return await change(connection, legacy, 1)
+
+    legacy_id = command(database, stale_legacy, runtime=True)
+    history = snapshot(database)
+    result = database.alembic("upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    assert snapshot(database) == history
+
+    async def stale_current(connection: AsyncConnection) -> UUID:
+        return await change(connection, current, 1)
+
+    constraint = "transactions_set_kind_plan"
+    assert_runtime_transition_rejected(database, stale_current, constraint)
+    assert [
+        tuple(row)
+        for row in query(
+            database,
+            "SELECT a.id, v.violation FROM public.financial_actions a "
+            "CROSS JOIN LATERAL public.financial_transition_violations(a.user_id,a.id) v "
+            f"WHERE a.id='{legacy_id}'",
+        )
+    ] == [(legacy_id, constraint)]
+
+    async def current_revision(connection: AsyncConnection) -> UUID:
+        return await change(connection, current, 2)
+
+    current_id = command(database, current_revision, runtime=True)
+
+    async def conflicts(connection: AsyncConnection) -> tuple[bool, bool, bool]:
+        result = await connection.execute(
+            text(
+                "SELECT public.has_transaction_action_conflict(:owner,:legacy),"
+                "public.has_transaction_action_conflict(:other,:legacy),"
+                "public.has_transaction_action_conflict(:other,:current)"
+            ),
+            {
+                "owner": legacy.owner,
+                "legacy": legacy_id,
+                "other": current.owner,
+                "current": current_id,
+            },
+        )
+        saved, foreign, valid = result.one()
+        return bool(saved), bool(foreign), bool(valid)
+
+    assert command(database, conflicts, runtime=True) == (True, False, False)
+    history = snapshot(database)
+    assert database.alembic("downgrade", "0019").returncode == 0
+    assert financial_functions(database) == previous_functions
+    offline_upgrade = database.alembic("upgrade", "0019:0020", "--sql")
+    assert offline_upgrade.returncode == 0, offline_upgrade.stderr
+    database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
+    assert snapshot(database) == history
+
+
+async def category_for(connection: AsyncConnection, owner: UUID) -> UUID:
+    category = uuid4()
+    await connection.execute(
+        text(
+            "INSERT INTO categories(id,user_id,name,name_key,kind) VALUES (:id,:owner,:name,:name,'expense')"
+        ),
+        {"id": category, "owner": owner, "name": str(category)},
+    )
+    return category
+
+
+async def write_plan_item(
+    connection: AsyncConnection, value: Book, identity: UUID, fact: UUID, kind: str
+) -> None:
+    before = await transaction_snapshot(connection, fact)
+    await connection.execute(
+        text("UPDATE transactions SET kind=:kind,last_action_id=:action WHERE id=:id"),
+        {"kind": kind, "action": identity, "id": fact},
+    )
+    await item(connection, value.owner, identity, fact, before)
+
+
+async def inconsistent_transaction_plan(connection: AsyncConnection, case: str) -> UUID:
+    if case == "set_category_stale":
+        value = await book(connection)
+        fact = value.facts[0]
+        await classify(
+            connection,
+            value,
+            fact,
+            kind="set_category",
+            changes={"category_origin": "manual"},
+        )
+        category = await category_for(connection, value.owner)
+        return await classify(
+            connection,
+            value,
+            fact,
+            kind="set_category",
+            changes={"category_id": category, "category_origin": "manual"},
+            parameters={
+                "transaction_id": str(fact),
+                "category_id": str(category),
+                "expected_revision": 1,
+            },
+        )
+
+    if case.startswith("set_kind_"):
+        value = await book(connection, ("100.00", "50.00"))
+        target, other = value.facts
+        if case in ("set_kind_other_type", "set_kind_wrong_type"):
+            actual = other if case == "set_kind_other_type" else target
+            await classify(connection, value, actual)
+            return await classify(
+                connection,
+                value,
+                actual,
+                changes={"kind": "income"},
+                parameters={
+                    "transaction_id": str(target),
+                    "kind": "unclassified",
+                    "expected_revision": 2,
+                },
+            )
+        identity, _ = await action(
+            connection,
+            value.owner,
+            "set_kind",
+            parameters={
+                "transaction_id": str(target),
+                "kind": "unclassified",
+                "expected_revision": 1,
+            },
+            result={"transaction_ids": [str(target), str(other)]},
+        )
+        for fact in value.facts:
+            await write_plan_item(connection, value, identity, fact, "unclassified")
+        return identity
+
+    if case.startswith("confirm_transfer_"):
+        value = await book(connection, ("-100.00", "-50.00"))
+        target, other = value.facts
+        incoming = None
+        counterpart = None
+        if case == "confirm_transfer_stale":
+            await classify(connection, value, target)
+        if case == "confirm_transfer_stale_counterpart":
+            credit = await book(connection, ("100.00",), owner=value.owner)
+            incoming = credit.facts[0]
+            await classify(connection, credit, incoming)
+            counterpart = {"transaction_id": str(incoming), "expected_revision": 1}
+        if case.startswith("confirm_transfer_extra"):
+            await transfer(connection, value, other)
+        link, actual = (
+            uuid4(),
+            other if case == "confirm_transfer_wrong_side" else target,
+        )
+        sides = [str(actual)]
+        if incoming is not None:
+            sides.append(str(incoming))
+        if case.startswith("confirm_transfer_extra"):
+            sides.append(str(other))
+        identity, _ = await action(
+            connection,
+            value.owner,
+            "confirm_transfer",
+            consents=["own_accounts"],
+            parameters={
+                "request": {
+                    "transaction_id": str(target),
+                    "expected_revision": 1,
+                    "counterpart": counterpart,
+                    "clear_categories": False,
+                },
+                "transfer_links": [
+                    {
+                        "id": str(link),
+                        "outgoing_transaction_id": str(actual),
+                        "incoming_transaction_id": str(incoming) if incoming else None,
+                    }
+                ],
+            },
+            result={"transaction_ids": sides},
+        )
+        await write_transfer_link(connection, value, identity, link, actual, incoming)
+        if case == "confirm_transfer_extra_after_check":
+            await connection.execute(
+                text("SET CONSTRAINTS public.financial_action_transition IMMEDIATE")
+            )
+        if case.startswith("confirm_transfer_extra"):
+            await write_plan_item(connection, value, identity, other, "transfer")
+        return identity
+
+    if case.startswith(("replace_transfer", "unlink_transfer")):
+        value = await book(connection, ("-100.00", "-100.00"))
+        credit = await book(connection, ("100.00", "100.00"), owner=value.owner)
+        target, actual = value.facts
+        wanted_credit, actual_credit = credit.facts
+        await transfer(connection, value, target)
+        ended = await transfer(connection, value, actual)
+        replace = case.startswith("replace_transfer")
+        created = uuid4() if replace else None
+        parameters = await transfer_change_parameters(
+            connection, ended, actual, actual_credit if replace else None, created
+        )
+        request = parameters["request"]
+        assert isinstance(request, dict)
+        if case != "replace_transfer_wrong_counterpart":
+            request["transaction_id"] = str(target)
+        if case in (
+            "replace_transfer_wrong_link_and_pair",
+            "replace_transfer_wrong_counterpart",
+        ):
+            request["counterpart_transaction_id"] = str(wanted_credit)
+        identity, _ = await action(
+            connection,
+            value.owner,
+            "replace_transfer" if replace else "unlink_transfer",
+            parameters=parameters,
+            consents=["own_accounts"] if replace else [],
+            result={
+                "transaction_ids": [str(actual), str(actual_credit)]
+                if replace
+                else [str(actual)]
+            },
+        )
+        await connection.execute(
+            text("UPDATE transfer_links SET ended_by_action_id=:action WHERE id=:id"),
+            {"id": ended, "action": identity},
+        )
+        if created is not None:
+            await write_transfer_link(
+                connection, value, identity, created, actual, actual_credit
+            )
+        else:
+            await write_plan_item(connection, value, identity, actual, "unclassified")
+        return identity
+
+    value = await book(connection, ("-100.00", "30.00", "20.00"))
+    original, target, other = value.facts
+    category = await category_for(connection, value.owner)
+    linked: dict[str, object] = {"kind": "refund", "refund_of_transaction_id": original}
+    unlinked: dict[str, object] = {"kind": "refund", "category_origin": "manual"}
+    unlink: dict[str, object] = {
+        "kind": "unclassified",
+        "refund_of_transaction_id": None,
+        "refund_action_id": None,
+        "category_origin": "none",
+    }
+    unlinked_consents = ["unlinked_refund", "unverified_limit"]
+    if case == "link_refund_category":
+        parameters = await refund_parameters(connection, target, "link_refund", linked)
+        effects = parameters["effects"]
+        assert isinstance(effects, dict)
+        effects["after"]["category_id"] = str(category)
+        return await classify(
+            connection,
+            value,
+            target,
+            kind="link_refund",
+            changes=linked,
+            parameters=parameters,
+        )
+    if case == "unlink_refund_wrong_target":
+        for fact in (target, other):
+            await classify(connection, value, fact, kind="link_refund", changes=linked)
+        parameters = await refund_parameters(
+            connection, target, "unlink_refund", unlink
+        )
+        return await classify(
+            connection,
+            value,
+            other,
+            kind="unlink_refund",
+            changes=unlink,
+            parameters=parameters,
+        )
+
+    kind = "confirm_unlinked_refund"
+    await classify(connection, value, target)
+    parameters = await refund_parameters(connection, target, kind, unlinked)
+    changes = unlinked | {"category_id": category}
+    if case == "confirm_unlinked_refund_wrong_kind":
+        await classify(
+            connection,
+            value,
+            target,
+            kind=kind,
+            changes=unlinked,
+            consents=unlinked_consents,
+        )
+        changes = {
+            "kind": "income",
+            "category_origin": "none",
+            "refund_action_id": None,
+        }
+    return await classify(
+        connection,
+        value,
+        target,
+        kind=kind,
+        changes=changes,
+        parameters=parameters,
+        consents=unlinked_consents,
+    )
+
+
+@pytest.mark.parametrize(
+    "case,constraint",
+    [
+        ("set_category_stale", "transactions_set_category_plan"),
+        ("set_kind_extra", "transactions_set_kind_plan"),
+        ("set_kind_other_type", "transactions_set_kind_plan"),
+        ("set_kind_wrong_type", "transactions_set_kind_plan"),
+        ("confirm_transfer_wrong_side", "transfer_links_confirm_plan"),
+        ("confirm_transfer_stale", "transfer_links_confirm_plan"),
+        ("confirm_transfer_stale_counterpart", "transfer_links_confirm_plan"),
+        ("confirm_transfer_extra", "transfer_links_confirm_plan"),
+        ("confirm_transfer_extra_after_check", "transfer_links_confirm_plan"),
+        ("replace_transfer_wrong_link_and_pair", "transfer_links_replace_plan"),
+        ("replace_transfer_wrong_anchor", "transfer_links_replace_plan"),
+        ("replace_transfer_wrong_counterpart", "transfer_links_replace_plan"),
+        ("unlink_transfer_wrong_target", "transfer_links_unlink_plan"),
+        ("link_refund_category", "transactions_link_refund_plan"),
+        ("unlink_refund_wrong_target", "transactions_unlink_refund_plan"),
+        (
+            "confirm_unlinked_refund_category",
+            "transactions_confirm_unlinked_refund_plan",
+        ),
+        (
+            "confirm_unlinked_refund_wrong_kind",
+            "transactions_confirm_unlinked_refund_plan",
+        ),
+    ],
+)
+def test_accepted_transaction_plan_at_commit_and_immediate(
+    constraint_database: TestPostgres, case: str, constraint: str
+) -> None:
+    database = constraint_database
+    assert database.alembic("downgrade", "0019").returncode == 0
+
+    async def write(connection: AsyncConnection) -> UUID:
+        return await inconsistent_transaction_plan(connection, case)
+
+    legacy_id = command(database, write, runtime=True)
+    history = snapshot(database)
+    result = database.alembic("upgrade", "head")
+    assert result.returncode == 0, result.stderr
+    assert snapshot(database) == history
+    assert [
+        row[0]
+        for row in query(
+            database,
+            "SELECT v.violation FROM public.financial_actions a "
+            "CROSS JOIN LATERAL public.financial_transition_violations(a.user_id,a.id) v "
+            f"WHERE a.id='{legacy_id}'",
+        )
+    ] == [constraint]
+    assert_runtime_transition_rejected(database, write, constraint)
+
+
 @pytest.mark.parametrize("write_second", [True, False])
 def test_confirm_transfer_accepts_only_one_link(
     constraint_database: TestPostgres, write_second: bool
@@ -594,7 +984,7 @@ def test_confirm_transfer_accepts_only_one_link(
 
     legacy_id = command(database, legacy_confirmation, runtime=True)
     history = snapshot(database)
-    result = database.alembic("upgrade", "head")
+    result = database.alembic("upgrade", "0018")
     assert result.returncode == 0, result.stderr
     assert snapshot(database) == history
 
@@ -615,7 +1005,7 @@ def test_confirm_transfer_accepts_only_one_link(
     assert financial_functions(database) == previous_functions
     assert snapshot(database) == history
 
-    offline_upgrade = database.alembic("upgrade", "0017:head", "--sql")
+    offline_upgrade = database.alembic("upgrade", "0017:0018", "--sql")
     assert offline_upgrade.returncode == 0, offline_upgrade.stderr
     database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
     assert snapshot(database) == history
@@ -822,7 +1212,7 @@ def test_financial_actions_match_their_accepted_plan(
 
     legacy_id = command(database, legacy_mismatch, runtime=True)
     history = snapshot(database)
-    result = database.alembic("upgrade", "head")
+    result = database.alembic("upgrade", "0019")
     assert result.returncode == 0, result.stderr
     assert snapshot(database) == history
 
@@ -845,7 +1235,7 @@ def test_financial_actions_match_their_accepted_plan(
     history = snapshot(database)
     assert database.alembic("downgrade", "0018").returncode == 0
     assert financial_functions(database) == previous_functions
-    offline_upgrade = database.alembic("upgrade", "0018:head", "--sql")
+    offline_upgrade = database.alembic("upgrade", "0018:0019", "--sql")
     assert offline_upgrade.returncode == 0, offline_upgrade.stderr
     database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
     assert snapshot(database) == history
@@ -1522,7 +1912,8 @@ def test_head_metadata_trigger_timing_and_restricted_functions(
     assert database.alembic("upgrade", "head").returncode == 0
     rows = query(
         database,
-        "SELECT tgname,tgdeferrable,tginitdeferred FROM pg_trigger WHERE NOT tgisinternal AND tgname LIKE 'financial_%'",
+        "SELECT tgname,tgdeferrable,tginitdeferred FROM pg_trigger WHERE NOT tgisinternal "
+        "AND (tgname LIKE 'financial_%' OR tgname='transaction_refund_original_revision')",
     )
     deferred = {row[0] for row in rows if row[1] and row[2]}
     assert {
@@ -1543,15 +1934,21 @@ def test_head_metadata_trigger_timing_and_restricted_functions(
             "financial_guard_action",
             "financial_category_archive",
             "financial_transaction_transition",
+            "transaction_refund_original_revision",
         ):
             assert not row[1] and not row[2]
     functions = query(
         database,
-        "SELECT prosecdef,proconfig,has_function_privilege('financeiq_runtime',p.oid,'EXECUTE') FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND proname LIKE 'financial_%'",
+        "SELECT proname,prosecdef,proconfig,has_function_privilege('financeiq_runtime',p.oid,'EXECUTE') "
+        "FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND "
+        "(proname LIKE 'financial_%' OR proname IN ('transaction_plan_violation',"
+        "'check_transaction_refund_original_revision','check_transaction_accepted_plan',"
+        "'has_transaction_action_conflict'))",
     )
     assert functions
-    for row in functions:
-        assert row[0] and "search_path=pg_catalog, pg_temp" in row[1] and not row[2]
+    for name, security_definer, config, runtime_execute in functions:
+        assert security_definer and "search_path=pg_catalog, pg_temp" in config
+        assert runtime_execute == (name == "has_transaction_action_conflict")
 
 
 def test_owner_lock_revision_preserves_history_and_trigger_contract(

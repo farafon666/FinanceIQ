@@ -33,6 +33,7 @@ from tests.support.financial import (
     classify,
     confirm_transfers_in_one_action,
     confirmation,
+    refund_parameters,
     snapshot,
     transfer,
 )
@@ -1980,6 +1981,70 @@ async def submit_refund(
         headers=write_headers(client),
         json=payload,
     )
+
+
+@pytest.mark.parametrize("operation", ["link", "confirm_unlinked"])
+async def test_replay_of_legacy_refund_with_conflicting_category_returns_409(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    runtime_postgres: TestPostgres,
+    operation: str,
+) -> None:
+    client, other_client = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    category = await create_category(client, "expense")
+    async with financial_engine.begin() as connection:
+        value = await book(connection, ("-100.00", "30.00"), owner=owner)
+        original, refund = value.facts
+        if operation == "confirm_unlinked":
+            await classify(connection, value, refund)
+    choice: dict[str, object] = {"operation": operation}
+    changes: dict[str, object] = {"kind": "refund"}
+    accepted: dict[str, bool] = {}
+    if operation == "link":
+        choice["original_transaction_id"] = str(original)
+        changes["refund_of_transaction_id"] = original
+    else:
+        choice["category_id"] = category
+        accepted = {"unlinked_refund": True, "unverified_limit": True}
+        changes["category_origin"] = "manual"
+    payload = await refund_command(client, refund, choice, **accepted)
+    kind = "link_refund" if operation == "link" else "confirm_unlinked_refund"
+    assert runtime_postgres.alembic("downgrade", "0019").returncode == 0
+    try:
+        async with financial_engine.begin() as connection:
+            parameters = await refund_parameters(connection, refund, kind, changes)
+            parameters["request"] = {
+                "transaction_id": str(refund),
+                "choice": choice,
+                "preview_digest": payload["preview_digest"],
+                "consents": sorted(accepted),
+            }
+            effects = parameters["effects"]
+            assert isinstance(effects, dict)
+            effects["after"]["category_id"] = category
+            action_id = await classify(
+                connection,
+                value,
+                refund,
+                kind=kind,
+                changes=changes,
+                parameters=parameters,
+                consents=sorted(accepted),
+            )
+    finally:
+        result = runtime_postgres.alembic("upgrade", "head")
+        assert result.returncode == 0, result.stderr
+
+    payload["request_id"] = str(action_id)
+    current = await client.get(f"{TRANSACTIONS}/{refund}")
+    assert current.status_code == 200 and current.json()["category_id"] is None
+    response = await submit_refund(client, refund, payload)
+    assert (
+        response.status_code == 409 and response.json()["error"]["code"] == "conflict"
+    )
+    assert (await submit_refund(other_client, refund, payload)).status_code == 404
+    assert (await client.get(f"{TRANSACTIONS}/{refund}")).json() == current.json()
 
 
 async def test_linked_refunds_use_their_own_period_and_exact_limit(

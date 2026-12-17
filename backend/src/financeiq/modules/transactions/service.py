@@ -299,7 +299,10 @@ async def set_transaction_category(
                 session, user_id=user_id, request_id=request_id
             )
             if saved is not None:
-                if saved.action_type != "set_category":
+                if (
+                    saved.action_type != "set_category"
+                    or await repository.has_action_conflict(saved.id)
+                ):
                     raise CategoryChangeConflict
                 evidence = ActionEvidence.model_validate(saved.details)
                 if evidence.accepted_plan.parameters != parameters:
@@ -393,7 +396,10 @@ async def set_transaction_kind(
                 session, user_id=user_id, request_id=request_id
             )
             if saved is not None:
-                if saved.action_type != "set_kind":
+                if (
+                    saved.action_type != "set_kind"
+                    or await repository.has_action_conflict(saved.id)
+                ):
                     raise KindChangeConflict
                 evidence = ActionEvidence.model_validate(saved.details)
                 if evidence.accepted_plan.parameters != parameters:
@@ -485,7 +491,10 @@ async def confirm_transfer(
                 session, user_id=user_id, request_id=request_id
             )
             if saved is not None:
-                if saved.action_type != "confirm_transfer":
+                if (
+                    saved.action_type != "confirm_transfer"
+                    or await repository.has_action_conflict(saved.id)
+                ):
                     raise TransferConfirmationConflict
                 plan = ActionEvidence.model_validate(saved.details).accepted_plan
                 if plan.parameters.get("request") != request:
@@ -639,7 +648,10 @@ async def change_transfer(
                 session, user_id=user_id, request_id=request_id
             )
             if saved is not None:
-                if saved.action_type != action_type:
+                if (
+                    saved.action_type != action_type
+                    or await repository.has_action_conflict(saved.id)
+                ):
                     raise TransferConfirmationConflict
                 evidence = ActionEvidence.model_validate(saved.details)
                 parameters = evidence.accepted_plan.parameters
@@ -902,16 +914,26 @@ async def change_refund(
                 session, user_id=user_id, request_id=request_id
             )
             if saved is not None:
-                if saved.action_type != action_type:
+                if (
+                    saved.action_type != action_type
+                    or await repository.has_action_conflict(saved.id)
+                ):
                     raise RefundChangeConflict
                 parameters = ActionEvidence.model_validate(
                     saved.details
                 ).accepted_plan.parameters
                 if parameters.get("request") != request:
                     raise RefundChangeConflict
-                effects = RefundChangeEffects.model_validate(parameters["effects"])
+                effects = parameters["effects"]
+                if not isinstance(effects, dict):
+                    raise RefundChangeConflict
+                classification = RefundClassification.model_validate(
+                    effects.get("after")
+                )
                 state = await repository.get_action_state(saved.id, transaction_id)
-                return _refund_change_result(effects, state.revision)
+                return _refund_change_result(
+                    transaction_id, classification, state.revision
+                )
 
             plan = await _prepare_refund_change(
                 session, repository, user_id, transaction_id, choice
@@ -955,7 +977,9 @@ async def change_refund(
                 category_id=category_id,
                 action_id=action_id,
             )
-            return _refund_change_result(plan.effects, state.revision)
+            return _refund_change_result(
+                transaction_id, plan.effects.after, state.revision
+            )
 
     try:
         return await change_once()
@@ -970,10 +994,10 @@ def _refund_choice_parameters(choice: RefundChoice) -> dict[str, JsonValue]:
 
 
 def _refund_change_result(
-    effects: RefundChangeEffects, revision: int
+    transaction_id: UUID, classification: RefundClassification, revision: int
 ) -> RefundChangeResult:
     return RefundChangeResult.model_validate(
-        effects.after.model_dump() | {"id": effects.id, "revision": revision}
+        classification.model_dump() | {"id": transaction_id, "revision": revision}
     )
 
 

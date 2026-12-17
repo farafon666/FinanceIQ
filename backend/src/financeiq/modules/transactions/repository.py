@@ -127,6 +127,17 @@ class TransactionRepository:
         state = (await self._session.scalars(statement)).one()
         return TransactionState.model_validate(state)
 
+    async def has_action_conflict(self, action_id: UUID) -> bool:
+        return bool(
+            await self._session.scalar(
+                select(
+                    func.public.has_transaction_action_conflict(
+                        self._user_id, action_id
+                    )
+                )
+            )
+        )
+
     async def get_action_states(self, action_id: UUID) -> dict[UUID, TransactionState]:
         statement = (
             select(
