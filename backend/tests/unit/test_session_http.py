@@ -2,17 +2,22 @@
 
 from collections.abc import Iterator
 from hashlib import sha256
+from pathlib import Path
 from uuid import UUID
 
 import pytest
+from fastapi import APIRouter, Request, Response
 from fastapi.testclient import TestClient
 from httpx import SyncByteStream
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from financeiq.api.origin import SameOriginRoute
 from financeiq.main import create_app
 from financeiq.modules.auth import dependencies
+from financeiq.modules.auth.dependencies import CurrentWriteSession
 from financeiq.modules.auth.domain import encode_token
 from financeiq.modules.auth.service import AuthenticatedSession
+from financeiq.modules.imports.upload import ImportAdmission, receive_workbook
 
 ME = "/api/v1/auth/me"
 LOGOUT = "/api/v1/auth/logout"
@@ -68,6 +73,53 @@ def session_headers(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
 
     monkeypatch.setattr(dependencies, "authenticate_session", authenticate)
     return {"Origin": ORIGIN, "Cookie": f"{COOKIE}={SESSION_TOKEN}"}
+
+
+@pytest.mark.parametrize("rejection", ["origin", "session", "csrf", None])
+def test_workbook_receiver_runs_after_write_guards(
+    session_headers: dict[str, str], tmp_path: Path, rejection: str | None
+) -> None:
+    app = create_app()
+    router = APIRouter(route_class=SameOriginRoute)
+    admission = ImportAdmission()
+
+    @router.post("/test-workbook")
+    async def upload(request: Request, current: CurrentWriteSession) -> Response:
+        with admission.reserve(current.user_id):
+            async with receive_workbook(
+                request.headers.get("content-type"),
+                request.stream(),
+                temp_root=tmp_path,
+            ) as workbook:
+                assert workbook.path.read_bytes() == b"synthetic-workbook"
+        return Response(status_code=204)
+
+    app.include_router(router)
+    multipart = (
+        b'--test\r\nContent-Disposition: form-data; name="file"; '
+        b'filename="synthetic.xlsx"\r\n\r\nsynthetic-workbook\r\n--test--\r\n'
+    )
+    headers = session_headers | {
+        "X-CSRF-Token": encode_token(CSRF_SECRET),
+        "Content-Type": "multipart/form-data; boundary=test",
+    }
+    if rejection == "origin":
+        headers["Origin"] = "https://elsewhere.test"
+    if rejection == "session":
+        del headers["Cookie"]
+    if rejection == "csrf":
+        del headers["X-CSRF-Token"]
+    with TestClient(app, base_url=ORIGIN) as client:
+        response = client.post(
+            "/test-workbook",
+            headers=headers,
+            content=multipart if rejection is None else UnreadableBody(),
+        )
+    assert (
+        response.status_code
+        == {"origin": 403, "session": 401, "csrf": 403, None: 204}[rejection]
+    )
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(

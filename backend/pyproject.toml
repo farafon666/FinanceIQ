@@ -16,6 +16,7 @@ dependencies = [
     "fastapi==0.162.0",
     "pydantic==2.14.2",
     "pydantic-settings==2.16.2",
+    "python-multipart==0.0.36",
     "tzdata==2026.6",
     "uvicorn==0.54.0",
 ]
