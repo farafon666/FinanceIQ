@@ -655,7 +655,7 @@ def test_set_kind_plan_rejects_stale_revision(
     history = snapshot(database)
     assert database.alembic("downgrade", "0019").returncode == 0
     assert financial_functions(database) == previous_functions
-    offline_upgrade = database.alembic("upgrade", "0019:0020", "--sql")
+    offline_upgrade = database.alembic("upgrade", "0019:head", "--sql")
     assert offline_upgrade.returncode == 0, offline_upgrade.stderr
     database.psql("SET ROLE financeiq_migrator;\n" + offline_upgrade.stdout)
     assert snapshot(database) == history
@@ -1933,6 +1933,8 @@ def test_head_metadata_trigger_timing_and_restricted_functions(
             "financial_fact_effects",
             "financial_guard_action",
             "financial_category_archive",
+            "financial_record_refund_preview",
+            "financial_refund_preview_amount",
             "financial_transaction_transition",
             "transaction_refund_original_revision",
         ):

@@ -8,6 +8,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from financeiq.db.errors import DatabaseError
@@ -1983,6 +1984,102 @@ async def submit_refund(
     )
 
 
+@pytest.mark.parametrize("conflict", ["consent", "available_amount"])
+@pytest.mark.parametrize("legacy", [False, True], ids=["write", "replay"])
+async def test_refund_plan_matches_request_and_available_amount(
+    transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    runtime_postgres: TestPostgres,
+    conflict: str,
+    legacy: bool,
+) -> None:
+    client, _ = transaction_clients
+    owner = UUID((await client.get(f"{AUTH}/me")).json()["id"])
+    async with financial_engine.begin() as connection:
+        value = await book(connection, ("-100.00", "30.00", "20.00"), owner=owner)
+    original, refund, other = value.facts
+    recorded_consents: list[str] = []
+    if conflict == "consent":
+        category = await create_category(client, "income")
+        assert (await change_category(client, refund, category, 1)).status_code == 200
+        recorded_consents.append("clear_category")
+
+    choice: dict[str, object] = {
+        "operation": "link",
+        "original_transaction_id": str(original),
+    }
+    preview = await refund_preview(client, refund, choice)
+    assert preview.status_code == 200
+    effects = preview.json()
+    digest = effects.pop("preview_digest")
+    payload = choice | {"request_id": str(uuid4()), "preview_digest": digest}
+    if conflict == "available_amount":
+        accepted = await refund_command(client, other, choice)
+        assert (await submit_refund(client, other, accepted)).status_code == 200
+        updated = (await refund_preview(client, refund, choice)).json()[
+            "proposed_original"
+        ]
+        assert effects["proposed_original"]["revision"] == updated["revision"]
+        assert updated["available_amount"] == "80.00"
+    assert (await submit_refund(client, refund, payload)).status_code == 409
+
+    parameters = {
+        "request": {
+            "transaction_id": str(refund),
+            "choice": choice,
+            "preview_digest": digest,
+            "consents": [],
+        },
+        "effects": effects,
+        "historical_original": None,
+    }
+
+    async def write_recorded_link() -> UUID:
+        async with financial_engine.begin() as connection:
+            return await classify(
+                connection,
+                value,
+                refund,
+                kind="link_refund",
+                changes={
+                    "kind": "refund",
+                    "refund_of_transaction_id": original,
+                    "category_id": None,
+                    "category_origin": "none",
+                },
+                parameters=parameters,
+                consents=recorded_consents,
+            )
+
+    if legacy:
+        result = runtime_postgres.alembic("downgrade", "0020")
+        assert result.returncode == 0, result.stderr
+        try:
+            payload["request_id"] = str(await write_recorded_link())
+        finally:
+            result = runtime_postgres.alembic("upgrade", "head")
+            assert result.returncode == 0, result.stderr
+        assert (await submit_refund(client, refund, payload)).status_code == 409
+        if conflict == "available_amount":
+            unlink = await refund_command(client, other, {"operation": "unlink"})
+            assert (await submit_refund(client, other, unlink)).status_code == 200
+            assert (await submit_refund(client, refund, payload)).status_code == 409
+    else:
+        before = await client.get(f"{TRANSACTIONS}/{refund}")
+        audit = text(
+            "SELECT id FROM financial_action_transactions "
+            "WHERE user_id=:owner AND transaction_id=:refund ORDER BY id"
+        )
+        async with financial_engine.connect() as connection:
+            args = {"owner": owner, "refund": refund}
+            audit_before = (await connection.scalars(audit, args)).all()
+            with pytest.raises(DBAPIError) as error:
+                await write_recorded_link()
+            assert getattr(error.value.orig, "sqlstate", None) == "23514"
+            assert (await connection.scalars(audit, args)).all() == audit_before
+        assert (await client.get(f"{TRANSACTIONS}/{refund}")).json() == before.json()
+
+
 @pytest.mark.parametrize("operation", ["link", "confirm_unlinked"])
 async def test_replay_of_legacy_refund_with_conflicting_category_returns_409(
     transaction_clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
@@ -2113,6 +2210,9 @@ async def test_linked_refunds_use_their_own_period_and_exact_limit(
             client, second, await refund_command(client, second, choice)
         )
     ).status_code == 200
+    assert (
+        await submit_refund(client, first, command | {"clear_category": True})
+    ).json() == result.json()
     assert (await refund_preview(client, excess, choice)).status_code == 409
     assert (
         await change_kind(client, original, "unclassified", 2, clear_category=True)

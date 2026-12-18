@@ -443,9 +443,13 @@ async def refund_parameters(
         row = (
             await connection.execute(
                 text(
-                    "SELECT account_id,occurred_on,amount,revision FROM transactions WHERE id=:id"
+                    "SELECT original.account_id,original.occurred_on,original.amount,original.revision, "
+                    "abs(original.amount)-coalesce((SELECT sum(abs(refund.amount)) FROM transactions refund "
+                    "WHERE refund.user_id=original.user_id AND refund.refund_of_transaction_id=original.id "
+                    "AND refund.cancelled_by_id IS NULL AND refund.id<>:refund),0) AS available "
+                    "FROM transactions original WHERE original.id=:id"
                 ),
-                {"id": UUID(str(identity))},
+                {"id": UUID(str(identity)), "refund": fact},
             )
         ).one_or_none()
         if row is None:
@@ -456,7 +460,7 @@ async def refund_parameters(
             "occurred_on": str(row.occurred_on),
             "amount": str(row.amount),
             "revision": row.revision,
-            "available_amount": str(abs(row.amount)),
+            "available_amount": str(row.available),
         }
 
     def classification(state: dict[str, object]) -> dict[str, object]:
@@ -551,6 +555,9 @@ async def classify(
         "confirm_unlinked_refund",
     ):
         parameters = await refund_parameters(connection, fact, kind, changes)
+        request = parameters["request"]
+        assert isinstance(request, dict)
+        request["consents"] = consents or []
     await action(
         connection,
         value.owner,

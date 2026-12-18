@@ -220,6 +220,8 @@ async def test_two_partial_refunds_cannot_exceed_the_original(
         await connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
 
     async def second_refund(connection: AsyncConnection) -> None:
+        # Build a fresh plan after waiting so only the total refund limit is violated.
+        await take_root(connection, value.owner)
         await refund(connection, second)
 
     assert await race(financial_engine, first_refund, second_refund) == "23514"
