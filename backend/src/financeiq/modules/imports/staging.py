@@ -3,15 +3,14 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from math import ceil
 from time import monotonic
 from uuid import UUID
 
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from financeiq.db.errors import RetryableDatabaseError
 from financeiq.db.session import session_scope, transaction
+from financeiq.modules.imports.deadline import limit_preview_database_wait
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
 from financeiq.modules.imports.models import ImportAttempt
 from financeiq.modules.imports.normalization import StagedRow, normalize_workbook_row
@@ -49,17 +48,8 @@ class _Staging:
 
     async def write(self, command: Callable[[ImportAttempt], Awaitable[None]]) -> None:
         async def write_once() -> None:
-            remaining = self.deadline - monotonic()
-            if remaining <= 0:
-                raise ParseWorkerError(ParseFailure.TIMEOUT)
             async with transaction(self.session):
-                await self.session.execute(
-                    text(
-                        "SELECT set_config('statement_timeout', :timeout, true), "
-                        "set_config('lock_timeout', :timeout, true)"
-                    ),
-                    {"timeout": f"{ceil(remaining * 1000)}ms"},
-                )
+                await limit_preview_database_wait(self.session, self.deadline)
                 attempt = await lock_staging_attempt(
                     self.session, self.user_id, self.attempt_id
                 )

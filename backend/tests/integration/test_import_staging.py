@@ -20,6 +20,8 @@ from financeiq.db.errors import DatabaseError
 from financeiq.db.locks import lock_financial_owner
 from financeiq.db.session import create_session_factory, transaction
 from financeiq.modules.imports import staging
+from financeiq.modules.imports.mappings import AccountMappingSelection
+from financeiq.modules.imports.matching import match_staged_movements
 from financeiq.modules.imports.models import (
     ImportAccountMapping,
     ImportAttempt,
@@ -515,21 +517,54 @@ async def test_full_workbook_of_transfers(
         financial_engine, tmp_path / "source.xlsx", "movement_count_limit"
     )
     sessions = create_session_factory(financial_engine)
+    async with sessions() as session, transaction(session):
+        account_ids = (uuid4(), uuid4())
+        await session.execute(
+            text(
+                "INSERT INTO accounts(id,user_id,name,currency_code) "
+                "VALUES (:id,:owner,:name,'RUB')"
+            ),
+            [
+                {"id": account_id, "owner": owner, "name": f"Test {index}"}
+                for index, account_id in enumerate(account_ids)
+            ],
+        )
+    deadline = monotonic() + 30
     summary = await staging.stage_workbook(
         sessions,
         workbook,
         user_id=owner,
         attempt_id=attempt_id,
-        deadline=monotonic() + 30,
+        deadline=deadline,
     )
     assert summary == WorkbookSummary(
         source_rows=10_000, movements=20_000, blocked=False
     )
-    async with sessions() as session, transaction(session):
+    async with sessions() as session, transaction(session, read_only_snapshot=True):
         attempt = await session.get_one(ImportAttempt, attempt_id)
         assert (attempt.source_row_count, attempt.movement_count) == (10_000, 20_000)
-        assert (
-            await session.scalar(select(func.count()).select_from(ImportAccountMapping))
-            == 2
+        accounts = (
+            await session.scalars(
+                select(ImportAccountMapping.source_account_name).order_by(
+                    ImportAccountMapping.source_account_name
+                )
+            )
+        ).all()
+        matches = await match_staged_movements(
+            session,
+            user_id=owner,
+            attempt_id=attempt_id,
+            selections=[
+                AccountMappingSelection(name, identity)
+                for name, identity in zip(accounts, account_ids, strict=True)
+            ],
+            deadline=deadline,
         )
+        assert monotonic() < deadline
+        assert len(matches.groups) == 2
+        assert all(group.proposal == "pending" for group in matches.groups)
+        assert [len(group.movements) for group in matches.groups] == [10_000, 10_000]
+        assert {
+            movement.side for group in matches.groups for movement in group.movements
+        } == {"outgoing", "incoming"}
         assert await session.scalar(select(func.count()).select_from(Transaction)) == 0
