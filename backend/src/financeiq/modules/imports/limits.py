@@ -1,0 +1,6 @@
+"""Resource limits shared by the workbook upload and parser."""
+
+WORKBOOK_MAX_BYTES = 10 * 1024**2
+PREVIEW_TIMEOUT_SECONDS = 30
+WORKBOOK_MAX_SOURCE_ROWS = 10_000
+WORKBOOK_MAX_MOVEMENTS = 2 * WORKBOOK_MAX_SOURCE_ROWS

@@ -9,6 +9,14 @@ _CENT = Decimal("0.01")
 _ZERO = Decimal("0.00")
 
 
+class StoredMoneyRangeError(ValueError):
+    pass
+
+
+class StoredMoneyPrecisionError(ValueError):
+    pass
+
+
 def parse_stored_money(value: object) -> Decimal:
     if not isinstance(value, str) or _MONEY.fullmatch(value) is None:
         raise ValueError("Expected a decimal string.")
@@ -19,10 +27,10 @@ def validate_stored_money(amount: Decimal) -> Decimal:
     if not isinstance(amount, Decimal) or not amount.is_finite():
         raise ValueError("Expected a finite decimal amount.")
     if amount.copy_abs() > _MAX_STORED:
-        raise ValueError("Amount exceeds the storage range.")
+        raise StoredMoneyRangeError("Amount exceeds the storage range.")
     cents = amount.quantize(_CENT, context=Context(prec=18))
     if cents != amount:
-        raise ValueError("Amount must be exact to the kopeck.")
+        raise StoredMoneyPrecisionError("Amount must be exact to the kopeck.")
     return _ZERO if cents.is_zero() else cents
 
 

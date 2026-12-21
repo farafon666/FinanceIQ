@@ -20,7 +20,8 @@ from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import parse_options_header
 from starlette.requests import ClientDisconnect
 
-WORKBOOK_MAX_BYTES = 10 * 1024 * 1024
+from financeiq.modules.imports.limits import WORKBOOK_MAX_BYTES as WORKBOOK_MAX_BYTES
+
 UPLOAD_TIMEOUT_SECONDS = 60
 _MULTIPART_HEADER_MAX_BYTES = 8 * 1024
 _BODY_MAX_BYTES = WORKBOOK_MAX_BYTES + 64 * 1024
