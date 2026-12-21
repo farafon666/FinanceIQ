@@ -8,18 +8,26 @@ from financeiq.modules.imports.xlsx_parser import parse_workbook
 from financeiq.modules.imports.xlsx_types import (
     OrdinaryRow,
     ParserIssue,
+    WorkbookMetadata,
     WorkbookRow,
     WorkbookSummary,
 )
 from tests.support.money_manager_xlsx import CASES, build_workbook
 
 
-def test_approved_workbook_preserves_source_records(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("case_id", "date_system"), [("approved", "1900"), ("date_system_1904", "1904")]
+)
+def test_approved_workbook_preserves_source_records(
+    tmp_path: Path, case_id: str, date_system: str
+) -> None:
     workbook = tmp_path / "workbook.xlsx"
-    workbook.write_bytes(build_workbook("approved"))
+    workbook.write_bytes(build_workbook(case_id))
 
-    *rows, summary = parse_workbook(workbook, today=date(2026, 10, 5))
+    metadata, *rows, summary = parse_workbook(workbook, today=date(2026, 10, 5))
 
+    assert isinstance(metadata, WorkbookMetadata)
+    assert metadata.date_system == date_system
     assert summary == WorkbookSummary(source_rows=6, movements=7, blocked=False)
     assert all(isinstance(row, WorkbookRow) for row in rows)
     expenses = [
@@ -29,6 +37,7 @@ def test_approved_workbook_preserves_source_records(tmp_path: Path) -> None:
     data = expenses[1].data
     assert isinstance(data, OrdinaryRow)
     assert data.local_date == date(2026, 10, 3)
+    assert data.excel_date_serial == Decimal(expenses[1].raw_fields["Дата и время"])
     assert expenses[1].raw_fields["Сумма в валюте счета"] == "200.25"
     assert data.amount == Decimal("200.25")
 

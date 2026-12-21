@@ -29,6 +29,7 @@ from financeiq.modules.imports.xlsx_types import (
     Side,
     TransferRow,
     WorkbookEvent,
+    WorkbookMetadata,
     WorkbookRow,
     WorkbookSummary,
 )
@@ -282,7 +283,9 @@ class _RowValidation:
             self.issue(column, IssueCode.POSITIVE)
         return None
 
-    def day(self, *, today: date, epoch_1904: bool) -> date | None:
+    def source_date(
+        self, *, today: date, epoch_1904: bool
+    ) -> tuple[date, Decimal] | None:
         value = self.value(0, "number", IssueCode.DATE)
         if value is None:
             return None
@@ -298,11 +301,11 @@ class _RowValidation:
             self.issue(0, IssueCode.DATE)
         else:
             if day <= today:
-                return day
+                return day, serial
             self.issue(0, IssueCode.FUTURE_DATE)
         return None
 
-    def ordinary(self, day: date | None) -> OrdinaryRow | None:
+    def ordinary(self, source_date: tuple[date, Decimal] | None) -> OrdinaryRow | None:
         category = self.text(1, required=False)
         account = self.text(2)
         amount = self.amount(3)
@@ -321,14 +324,16 @@ class _RowValidation:
             self.issue(5, IssueCode.OPERATION_AMOUNT)
         if (
             self.issues
-            or day is None
+            or source_date is None
             or account is None
             or amount is None
             or currency is None
         ):
             return None
+        local_date, excel_date_serial = source_date
         return OrdinaryRow(
-            local_date=day,
+            local_date=local_date,
+            excel_date_serial=excel_date_serial,
             account=account,
             amount=amount,
             currency=currency,
@@ -339,7 +344,7 @@ class _RowValidation:
             comment=comment,
         )
 
-    def transfer(self, day: date | None) -> TransferRow | None:
+    def transfer(self, source_date: tuple[date, Decimal] | None) -> TransferRow | None:
         outgoing = self.text(1)
         incoming = self.text(2)
         outgoing_amount = self.amount(3)
@@ -349,7 +354,7 @@ class _RowValidation:
         comment = self.comment(7)
         if (
             self.issues
-            or day is None
+            or source_date is None
             or outgoing is None
             or outgoing_amount is None
             or outgoing_currency is None
@@ -360,8 +365,10 @@ class _RowValidation:
             return None
         if outgoing_amount != incoming_amount:
             self.issue(5, IssueCode.UNEQUAL_TRANSFER)
+        local_date, excel_date_serial = source_date
         return TransferRow(
-            local_date=day,
+            local_date=local_date,
+            excel_date_serial=excel_date_serial,
             outgoing_account=outgoing,
             outgoing_amount=outgoing_amount,
             outgoing_currency=outgoing_currency,
@@ -375,8 +382,12 @@ class _RowValidation:
         extra_columns = [column for column in self.cells if column >= len(self.headers)]
         if extra_columns:
             self.issue(extra_columns[0], IssueCode.EXTRA_COLUMN)
-        day = self.day(today=today, epoch_1904=epoch_1904)
-        data = self.transfer(day) if self.sheet == "Переводы" else self.ordinary(day)
+        source_date = self.source_date(today=today, epoch_1904=epoch_1904)
+        data = (
+            self.transfer(source_date)
+            if self.sheet == "Переводы"
+            else self.ordinary(source_date)
+        )
         return WorkbookRow(
             sheet=self.sheet,
             number=self.number,
@@ -468,6 +479,7 @@ def _parse(package: XlsxPackage, today: date) -> Iterator[WorkbookEvent]:
         reject()
     workbook = workbooks[0]
     sheets, epoch_1904 = _workbook_sheets(package, workbook)
+    yield WorkbookMetadata(date_system="1904" if epoch_1904 else "1900")
     relationships = package.relationships(workbook)
     string_parts = [
         target

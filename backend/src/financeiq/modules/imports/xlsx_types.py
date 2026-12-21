@@ -14,6 +14,7 @@ from financeiq.modules.imports.limits import (
 
 type SheetName = Literal["Расходы", "Доходы", "Переводы"]
 type Side = Literal["outgoing", "incoming"]
+type ExcelDateSystem = Literal["1900", "1904"]
 
 
 class IssueCode(StrEnum):
@@ -76,6 +77,7 @@ class ParserIssue(_Record):
 class OrdinaryRow(_Record):
     layout: Literal["ordinary"] = "ordinary"
     local_date: date
+    excel_date_serial: Decimal
     account: str
     amount: Decimal
     currency: Literal["RUB"] = "RUB"
@@ -89,6 +91,7 @@ class OrdinaryRow(_Record):
 class TransferRow(_Record):
     layout: Literal["transfer"] = "transfer"
     local_date: date
+    excel_date_serial: Decimal
     outgoing_account: str
     outgoing_amount: Decimal
     incoming_account: str
@@ -96,6 +99,11 @@ class TransferRow(_Record):
     outgoing_currency: Literal["RUB"] = "RUB"
     incoming_currency: Literal["RUB"] = "RUB"
     comment: str | None
+
+
+class WorkbookMetadata(_Record):
+    event: Literal["metadata"] = "metadata"
+    date_system: ExcelDateSystem
 
 
 class WorkbookRow(_Record):
@@ -116,7 +124,8 @@ class WorkbookSummary(_Record):
 
 
 type WorkbookEvent = Annotated[
-    WorkbookRow | WorkbookSummary | ParserIssue, Field(discriminator="event")
+    WorkbookMetadata | WorkbookRow | WorkbookSummary | ParserIssue,
+    Field(discriminator="event"),
 ]
 
 _REASONS = {

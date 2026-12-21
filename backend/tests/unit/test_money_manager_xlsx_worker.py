@@ -20,7 +20,11 @@ from financeiq.modules.imports.xlsx_supervisor import (
     ParseWorkerError,
     parse_received_workbook,
 )
-from financeiq.modules.imports.xlsx_types import WorkbookSummary
+from financeiq.modules.imports.xlsx_types import (
+    WorkbookMetadata,
+    WorkbookRow,
+    WorkbookSummary,
+)
 from tests.support.money_manager_xlsx import build_workbook
 
 _LINUX = pytest.mark.skipif(sys.platform != "linux", reason="Linux worker restrictions")
@@ -49,7 +53,8 @@ async def test_supervisor_requires_linux_isolation(
 @_LINUX
 async def test_worker_streams_the_approved_workbook(received: ReceivedWorkbook) -> None:
     async with parse_received_workbook(received) as events:
-        *rows, summary = [event async for event in events]
+        metadata, *rows, summary = [event async for event in events]
+    assert metadata == WorkbookMetadata(date_system="1900")
     assert len(rows) == 6
     assert summary == WorkbookSummary(source_rows=6, movements=7, blocked=False)
 
@@ -72,7 +77,8 @@ async def test_worker_streams_a_full_book_of_transfers(
                     source_rows=10_000, movements=20_000, blocked=False
                 )
                 break
-            rows += 1
+            if isinstance(event, WorkbookRow):
+                rows += 1
         else:
             pytest.fail("No completed summary")
     assert rows == 10_000
@@ -196,9 +202,11 @@ async def test_terminal_message_is_not_delivered_on_worker_crash(
     received: ReceivedWorkbook, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launch = asyncio.create_subprocess_exec
-    summary = WorkbookSummary(source_rows=6, movements=7, blocked=False)
+    metadata = WorkbookMetadata(date_system="1900")
+    summary = WorkbookSummary(source_rows=0, movements=0, blocked=True)
     script = (
-        f"import sys; print({summary.model_dump_json()!r}, flush=True); sys.exit(1)"
+        f"import sys; print({metadata.model_dump_json()!r}, flush=True); "
+        f"print({summary.model_dump_json()!r}, flush=True); sys.exit(1)"
     )
 
     async def crash(*_args: str, **kwargs: Any) -> asyncio.subprocess.Process:
@@ -207,5 +215,33 @@ async def test_terminal_message_is_not_delivered_on_worker_crash(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", crash)
     with pytest.raises(ParseWorkerError) as error:
         async with parse_received_workbook(received) as events:
+            assert await anext(events) == metadata
             await anext(events)
+    assert error.value.reason is ParseFailure.WORKER
+
+
+@pytest.mark.asyncio
+@_LINUX
+@pytest.mark.parametrize("metadata_count", [0, 2])
+async def test_worker_must_send_one_date_system_before_completion(
+    received: ReceivedWorkbook,
+    monkeypatch: pytest.MonkeyPatch,
+    metadata_count: int,
+) -> None:
+    launch = asyncio.create_subprocess_exec
+    metadata = WorkbookMetadata(date_system="1900")
+    summary = WorkbookSummary(source_rows=0, movements=0, blocked=True)
+    lines = [metadata.model_dump_json()] * metadata_count + [summary.model_dump_json()]
+    payload = "\n".join(lines)
+
+    async def invalid_protocol(
+        *_args: str, **kwargs: Any
+    ) -> asyncio.subprocess.Process:
+        return await launch(sys.executable, "-c", f"print({payload!r})", **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", invalid_protocol)
+    with pytest.raises(ParseWorkerError) as error:
+        async with parse_received_workbook(received) as events:
+            async for event in events:
+                assert event == metadata
     assert error.value.reason is ParseFailure.WORKER

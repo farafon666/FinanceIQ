@@ -191,6 +191,10 @@ def _swap_headers(workbook: _Workbook) -> None:
     workbook.set_cell(1, "E2", "inlineStr", "Сумма в валюте счета")
 
 
+def _late_invalid_headers(workbook: _Workbook) -> None:
+    workbook.set_cell(3, "B2", "inlineStr", "Неверный заголовок")
+
+
 def _hide_income_sheet(workbook: _Workbook) -> None:
     workbook.sheets()[1].set("state", "hidden")
 
@@ -237,6 +241,21 @@ def _formula_with_cached_amount(workbook: _Workbook) -> None:
 def _different_operation_amount(workbook: _Workbook) -> None:
     workbook.set_cell(1, "F3", "n", "1000.01")
     workbook.set_cell(1, "G3", "inlineStr", "RUB")
+
+
+def _invalid_transfer_currencies(workbook: _Workbook) -> None:
+    workbook.set_cell(3, "E3", "inlineStr", "USD")
+    workbook.set_cell(3, "G3", "inlineStr", "EUR")
+
+
+def _exact_provenance(workbook: _Workbook) -> None:
+    workbook.set_cell(1, "B4", "inlineStr", " Покупки ")
+    workbook.set_cell(1, "C4", "inlineStr", " Демо: основной ")
+    workbook.set_cell(1, "D4", "n", "9999999999999999.99")
+    workbook.set_cell(1, "F4", "n", "9999999999999999.990")
+    workbook.set_cell(1, "G4", "inlineStr", "RUB")
+    workbook.set_cell(1, "H4", "inlineStr", " тег 1;тег 2 ")
+    workbook.set_cell(1, "I4", "inlineStr", " Cafe\u0301\n== ")
 
 
 def _switch_to_1904_epoch(workbook: _Workbook) -> None:
@@ -403,6 +422,13 @@ CASES: Mapping[str, WorkbookCase] = MappingProxyType(
                 "Нарушен порядок заголовков листа «Расходы».", _FIX_STRUCTURE
             ),
         ),
+        "late_invalid_headers": _variant(
+            _late_invalid_headers,
+            outcome="invalid",
+            diagnostic=Diagnostic(
+                "Неверный заголовок листа «Переводы».", _FIX_STRUCTURE
+            ),
+        ),
         "extra_column": _expense_cell(
             "J3",
             "inlineStr",
@@ -461,6 +487,19 @@ CASES: Mapping[str, WorkbookCase] = MappingProxyType(
                 3,
                 "Сумма операции в валюте операции",
                 "Сумма операции отличается от суммы в валюте счета.",
+            ),
+        ),
+        "exact_provenance": _variant(_exact_provenance),
+        "multiple_row_errors": _variant(
+            _invalid_transfer_currencies,
+            outcome="invalid",
+            diagnostic=Diagnostic(
+                "Обе валюты перевода должны быть RUB.",
+                "Исправьте обе валюты и загрузите новую книгу.",
+                "Переводы",
+                3,
+                "Валюта исходящего счета",
+                "outgoing",
             ),
         ),
         "date_system_1904": _variant(_switch_to_1904_epoch),

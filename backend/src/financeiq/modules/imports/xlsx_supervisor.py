@@ -17,7 +17,9 @@ from financeiq.modules.imports.limits import (
 )
 from financeiq.modules.imports.upload import ReceivedWorkbook
 from financeiq.modules.imports.xlsx_types import (
+    ParserIssue,
     WorkbookEvent,
+    WorkbookMetadata,
     WorkbookRow,
     WorkbookSummary,
 )
@@ -44,7 +46,8 @@ async def _read_events(
     process: asyncio.subprocess.Process, deadline: float
 ) -> AsyncGenerator[WorkbookEvent]:
     assert process.stdout is not None
-    terminal: WorkbookEvent | None = None
+    terminal: WorkbookSummary | ParserIssue | None = None
+    metadata_seen = False
     source_rows = 0
     while True:
         if monotonic() >= deadline:
@@ -59,9 +62,14 @@ async def _read_events(
             event = _EVENT.validate_json(line)
         except OSError, ValueError:
             raise ParseWorkerError(ParseFailure.WORKER) from None
-        if isinstance(event, WorkbookRow):
+        if isinstance(event, WorkbookMetadata):
+            if metadata_seen:
+                raise ParseWorkerError(ParseFailure.WORKER)
+            metadata_seen = True
+            yield event
+        elif isinstance(event, WorkbookRow):
             source_rows += 1
-            if source_rows > WORKBOOK_MAX_SOURCE_ROWS:
+            if not metadata_seen or source_rows > WORKBOOK_MAX_SOURCE_ROWS:
                 raise ParseWorkerError(ParseFailure.WORKER)
             yield event
         else:
@@ -79,7 +87,7 @@ async def _read_events(
         or terminal is None
         or (
             isinstance(terminal, WorkbookSummary)
-            and terminal.source_rows != source_rows
+            and (not metadata_seen or terminal.source_rows != source_rows)
         )
     ):
         raise ParseWorkerError(ParseFailure.WORKER)
