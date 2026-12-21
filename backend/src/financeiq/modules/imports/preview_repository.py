@@ -1,0 +1,452 @@
+"""Persistence for the owner-scoped import preview."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import cast
+from uuid import UUID, uuid4
+
+from pydantic import JsonValue
+from sqlalchemy import String, and_, case, func, literal, select, text, tuple_, update
+from sqlalchemy.dialects.postgresql import JSONPATH
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
+from sqlalchemy.sql.elements import ColumnElement
+
+from financeiq.db.financial_actions import FinancialAction
+from financeiq.db.locks import lock_financial_owner, lock_financial_rows
+from financeiq.modules.imports.matching_repository import (
+    SOURCE_CODE,
+    find_repeated_workbook,
+)
+from financeiq.modules.imports.models import (
+    ImportAccountMapping,
+    ImportAttempt,
+    ImportBatch,
+    ImportCancellation,
+    ImportMovement,
+    ImportRow,
+)
+from financeiq.modules.imports.normalization import FORMAT_CODE
+from financeiq.modules.imports.preview_schemas import (
+    Diagnostic,
+    MappingItem,
+    MatchObservation,
+    MovementProposal,
+    PreviewMovement,
+    PreviewRow,
+    PreviewSummary,
+    PreviewTotals,
+)
+from financeiq.modules.imports.upload import ReceivedWorkbook
+from financeiq.modules.imports.xlsx_types import SheetName
+
+
+class PreviewNotFound(LookupError):
+    pass
+
+
+class PreviewConflict(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class AttemptView:
+    record: ImportAttempt
+    workbook_sha: bytes
+    expired: bool
+    summary: dict[str, JsonValue] | None
+    issue: dict[str, JsonValue] | None
+    initial_budget_ms: int | None
+    accepted_result: dict[str, JsonValue] | None
+    cancellation_id: UUID | None
+
+
+async def admit_workbook(
+    session: AsyncSession, user_id: UUID, workbook: ReceivedWorkbook
+) -> tuple[UUID, bool]:
+    await lock_financial_owner(session, user_id)
+    repeat = await find_repeated_workbook(
+        session, user_id=user_id, file_sha256=workbook.file_sha256
+    )
+    if repeat is not None and repeat.attempt is not None:
+        return repeat.attempt.id, False
+    count = await session.scalar(
+        select(func.count())
+        .select_from(ImportAttempt)
+        .where(
+            ImportAttempt.user_id == user_id,
+            ImportAttempt.status != "accepted",
+            ImportAttempt.content_present,
+        )
+    )
+    if count is not None and count >= 3:
+        raise PreviewConflict("import_content_limit")
+    if repeat is None:
+        batch_id = uuid4()
+        session.add(
+            ImportBatch(
+                id=batch_id,
+                user_id=user_id,
+                source_code=SOURCE_CODE,
+                format_code=FORMAT_CODE,
+                file_sha256=workbook.file_sha256,
+                byte_size=workbook.byte_size,
+            )
+        )
+        await session.flush()
+    else:
+        batch_id = repeat.batch_id
+    attempt_id = uuid4()
+    session.add(
+        ImportAttempt(
+            id=attempt_id,
+            user_id=user_id,
+            batch_id=batch_id,
+            attempt_number=1,
+            received_at=workbook.received_at,
+            expires_at=workbook.received_at + timedelta(hours=24),
+            parser_version=FORMAT_CODE,
+        )
+    )
+    return attempt_id, True
+
+
+async def read_attempt(
+    session: AsyncSession, user_id: UUID, attempt_id: UUID
+) -> AttemptView:
+    attempt = ImportAttempt
+    visible = and_(
+        attempt.content_present,
+        attempt.expires_at > func.statement_timestamp(),
+        attempt.status.in_(("preview", "rejected")),
+    )
+    statement = (
+        select(
+            attempt,
+            ImportBatch.file_sha256,
+            attempt.expires_at <= func.statement_timestamp(),
+            case((visible, attempt.preview_plan["summary"])),
+            case((visible, attempt.preview_plan["issue"])),
+            case((visible, attempt.preview_plan["initial_budget_ms"].as_integer())),
+            FinancialAction.details["result"],
+            ImportCancellation.id,
+        )
+        .join(
+            ImportBatch,
+            and_(ImportBatch.user_id == user_id, ImportBatch.id == attempt.batch_id),
+        )
+        .outerjoin(
+            FinancialAction,
+            and_(
+                FinancialAction.user_id == user_id,
+                FinancialAction.id == attempt.accepted_action_id,
+            ),
+        )
+        .outerjoin(
+            ImportCancellation,
+            and_(
+                ImportCancellation.user_id == user_id,
+                ImportCancellation.attempt_id == attempt.id,
+            ),
+        )
+        .where(attempt.user_id == user_id, attempt.id == attempt_id)
+        .options(defer(attempt.preview_plan))
+        .execution_options(populate_existing=True)
+    )
+    row = (await session.execute(statement)).tuples().one_or_none()
+    if row is None:
+        raise PreviewNotFound()
+    return AttemptView(*row)
+
+
+async def lock_attempt(
+    session: AsyncSession,
+    user_id: UUID,
+    attempt_id: UUID,
+    *,
+    account_ids: Sequence[UUID] = (),
+) -> AttemptView:
+    await lock_financial_owner(session, user_id)
+    batch_id = await session.scalar(
+        select(ImportAttempt.batch_id).where(
+            ImportAttempt.user_id == user_id, ImportAttempt.id == attempt_id
+        )
+    )
+    if batch_id is None:
+        raise PreviewNotFound()
+    await lock_financial_rows(
+        session,
+        user_id,
+        account_ids=account_ids,
+        batch_ids=(batch_id,),
+        attempt_ids=(attempt_id,),
+    )
+    return await read_attempt(session, user_id, attempt_id)
+
+
+async def summarize_staging(
+    session: AsyncSession, attempt: ImportAttempt
+) -> PreviewSummary:
+    assert attempt.source_row_count is not None and attempt.movement_count is not None
+    row, movement = ImportRow, ImportMovement
+    errors, warnings = (
+        await session.execute(
+            select(
+                func.count().filter(func.jsonb_array_length(row.validation_errors) > 0),
+                func.count().filter(row.raw_payload.has_key("warnings")),
+            ).where(row.user_id == attempt.user_id, row.attempt_id == attempt.id)
+        )
+    ).one()
+    totals = None
+    if not errors:
+        inflow, outflow, net = (
+            await session.execute(
+                select(
+                    func.coalesce(
+                        func.sum(movement.amount).filter(movement.amount > 0), 0
+                    ),
+                    func.coalesce(
+                        func.sum(movement.amount).filter(movement.amount < 0), 0
+                    ),
+                    func.coalesce(func.sum(movement.amount), 0),
+                ).where(
+                    movement.user_id == attempt.user_id,
+                    movement.attempt_id == attempt.id,
+                )
+            )
+        ).one()
+        totals = PreviewTotals(inflow=inflow, outflow=outflow, net=net)
+    return PreviewSummary(
+        source_row_count=attempt.source_row_count,
+        movement_count=attempt.movement_count,
+        invalid_row_count=errors,
+        warning_row_count=warnings,
+        totals=totals,
+    )
+
+
+async def list_mappings(
+    session: AsyncSession,
+    user_id: UUID,
+    attempt_id: UUID,
+    *,
+    after: UUID | None = None,
+    limit: int | None = None,
+) -> list[MappingItem]:
+    mapping = ImportAccountMapping
+    statement = (
+        select(mapping.id, mapping.source_account_name, mapping.account_id)
+        .where(mapping.user_id == user_id, mapping.attempt_id == attempt_id)
+        .order_by(mapping.id)
+        .limit(limit)
+    )
+    if after is not None:
+        statement = statement.where(mapping.id > after)
+    return [
+        MappingItem(
+            mapping_id=identity, source_account_name=name, account_id=account_id
+        )
+        for identity, name, account_id in (await session.execute(statement)).tuples()
+    ]
+
+
+async def persist_mapping_choices(
+    session: AsyncSession,
+    attempt: ImportAttempt,
+    *,
+    changed: dict[UUID, UUID],
+    prepared: Sequence[tuple[UUID, UUID, bytes]],
+) -> None:
+    tables = ImportAttempt.metadata.tables
+    movement = tables[ImportMovement.__tablename__]
+    scope = {"owner": attempt.user_id, "attempt": attempt.id}
+    if changed:
+        # The composite mapping/account FK is immediate on a remap.
+        await session.execute(
+            update(movement)
+            .where(
+                movement.c.user_id == attempt.user_id,
+                movement.c.attempt_id == attempt.id,
+                movement.c.mapping_id.in_(changed),
+                movement.c.account_id.is_not(None),
+            )
+            .values(account_id=None)
+        )
+        await session.execute(
+            text("""
+                UPDATE import_account_mappings AS mapping SET account_id = choice.account_id
+                FROM unnest(CAST(:ids AS uuid[]), CAST(:accounts AS uuid[]))
+                     AS choice(id, account_id)
+                WHERE mapping.user_id = :owner AND mapping.attempt_id = :attempt
+                  AND mapping.id = choice.id
+            """),
+            {**scope, "ids": list(changed), "accounts": list(changed.values())},
+        )
+    if prepared:
+        await session.execute(
+            text("""
+                UPDATE import_movements AS movement
+                SET account_id = choice.account_id, fingerprint = choice.fingerprint
+                FROM unnest(CAST(:ids AS uuid[]), CAST(:accounts AS uuid[]),
+                            CAST(:fingerprints AS bytea[])) AS choice(id, account_id, fingerprint)
+                WHERE movement.user_id = :owner AND movement.attempt_id = :attempt
+                  AND movement.id = choice.id
+                  AND (movement.account_id, movement.fingerprint)
+                      IS DISTINCT FROM (choice.account_id, choice.fingerprint)
+            """),
+            {
+                **scope,
+                "ids": [identity for identity, _, _ in prepared],
+                "accounts": [account for _, account, _ in prepared],
+                "fingerprints": [value for _, _, value in prepared],
+            },
+        )
+
+
+async def list_rows(
+    session: AsyncSession,
+    user_id: UUID,
+    attempt_id: UUID,
+    *,
+    after: tuple[str, int] | None,
+    limit: int,
+) -> list[PreviewRow]:
+    row, movement, attempt = ImportRow, ImportMovement, ImportAttempt
+    statement = select(row).where(row.user_id == user_id, row.attempt_id == attempt_id)
+    if after is not None:
+        statement = statement.where(tuple_(row.sheet_name, row.row_number) > after)
+    rows = (
+        await session.scalars(
+            statement.order_by(row.sheet_name, row.row_number).limit(limit)
+        )
+    ).all()
+    if not rows:
+        return []
+    proposed = attempt.preview_plan["movements"][func.cast(movement.id, String)]
+    movements = (
+        await session.execute(
+            select(movement, proposed)
+            .join(attempt, and_(attempt.user_id == user_id, attempt.id == attempt_id))
+            .where(
+                movement.user_id == user_id,
+                movement.attempt_id == attempt_id,
+                movement.row_id.in_([item.id for item in rows]),
+            )
+            .order_by(movement.side.desc())
+        )
+    ).tuples()
+    by_row: dict[UUID, list[PreviewMovement]] = {item.id: [] for item in rows}
+    for item, proposal in movements:
+        assert item.occurred_on is not None and item.amount is not None
+        by_row[item.row_id].append(
+            PreviewMovement(
+                movement_id=item.id,
+                mapping_id=item.mapping_id,
+                side=item.side,
+                account_id=item.account_id,
+                occurred_on=item.occurred_on,
+                amount=item.amount,
+                proposal=MovementProposal.model_validate(proposal)
+                if proposal
+                else None,
+            )
+        )
+    return [
+        PreviewRow(
+            sheet=cast("SheetName", item.sheet_name),
+            row_number=item.row_number,
+            source_values=cast(
+                dict[str, JsonValue],
+                item.source_values or (item.raw_payload or {}).get("fields", {}),
+            ),
+            errors=[
+                Diagnostic.model_validate(issue) for issue in item.validation_errors
+            ],
+            warnings=[
+                Diagnostic.model_validate(issue)
+                for issue in cast(
+                    list[object], (item.raw_payload or {}).get("warnings", [])
+                )
+            ],
+            movements=by_row[item.id],
+        )
+        for item in rows
+    ]
+
+
+async def plan_values(
+    session: AsyncSession,
+    user_id: UUID,
+    attempt_id: UUID,
+    *values: ColumnElement[object],
+) -> Sequence[object]:
+    result = await session.execute(
+        select(*values).where(
+            ImportAttempt.user_id == user_id, ImportAttempt.id == attempt_id
+        )
+    )
+    return tuple(result.one())
+
+
+def plan_array_page(
+    array: ColumnElement[object], start: int, limit: int
+) -> ColumnElement[object]:
+    return func.jsonb_path_query_array(
+        array, func.cast(literal(f"$[{start} to {start + limit - 1}]"), JSONPATH)
+    )
+
+
+async def read_observations(
+    session: AsyncSession,
+    user_id: UUID,
+    refs: dict[UUID, bool],
+) -> list[MatchObservation]:
+    row, movement, attempt = ImportRow, ImportMovement, ImportAttempt
+    mapping = ImportAccountMapping
+    statement = (
+        select(
+            movement.id,
+            movement.attempt_id,
+            row.sheet_name,
+            row.row_number,
+            movement.side,
+            mapping.source_account_name,
+            attempt.excel_date_system,
+            row.source_values,
+        )
+        .join(row, and_(row.user_id == user_id, row.id == movement.row_id))
+        .join(
+            mapping, and_(mapping.user_id == user_id, mapping.id == movement.mapping_id)
+        )
+        .join(
+            attempt,
+            and_(
+                attempt.user_id == user_id,
+                attempt.id == movement.attempt_id,
+                attempt.status == "accepted",
+            ),
+        )
+        .where(movement.user_id == user_id, movement.id.in_(refs))
+    )
+    records = {
+        identity: MatchObservation.model_validate(
+            {
+                "observation_id": identity,
+                "attempt_id": attempt_id,
+                "sheet": sheet,
+                "row_number": number,
+                "side": side,
+                "source_account_name": name,
+                "excel_date_system": date_system,
+                "source_values": source,
+                "cancelled": refs[identity],
+            }
+        )
+        for identity, attempt_id, sheet, number, side, name, date_system, source in (
+            await session.execute(statement)
+        ).tuples()
+    }
+    return [records[identity] for identity in refs]

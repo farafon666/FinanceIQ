@@ -14,6 +14,7 @@ from starlette.routing import Match
 
 _logger = logging.getLogger(__name__)
 _ERRORS = {
+    413: ("payload_too_large", "Размер запроса превышает допустимый предел."),
     400: ("invalid_json", "Проверьте формат JSON."),
     401: ("invalid_credentials", "Неверный email или пароль."),
     403: ("forbidden", "Доступ запрещён."),

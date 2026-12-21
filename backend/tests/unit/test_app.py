@@ -97,6 +97,12 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/transactions/{transaction_id}/transfer-change",
                         "/api/v1/transactions/{transaction_id}/refund-change/preview",
                         "/api/v1/transactions/{transaction_id}/refund-change",
+                        "/api/v1/imports",
+                        "/api/v1/imports/attempts/{attempt_id}/preview",
+                        "/api/v1/imports/attempts/{attempt_id}/preview/mappings",
+                        "/api/v1/imports/attempts/{attempt_id}/preview/rows",
+                        "/api/v1/imports/attempts/{attempt_id}/preview/matches/{group_id}",
+                        "/api/v1/imports/attempts/{attempt_id}/preview/matches/{group_id}/{fact_id}/observations",
                     },
                 )
                 operation = schema["paths"]["/api/v1/health"]["get"]

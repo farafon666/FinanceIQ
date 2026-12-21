@@ -40,6 +40,9 @@ from financeiq.modules.categories.schemas import (
     RulePatchRequest,
     RulePrioritiesRequest,
 )
+from financeiq.modules.imports.preview_schemas import MappingRequest
+from financeiq.modules.imports.router import IMPORTS_PREFIX
+from financeiq.modules.imports.upload import ImportAdmission
 from financeiq.modules.transactions.router import TRANSACTIONS_PREFIX
 from financeiq.modules.transactions.schemas import (
     RefundChangePreviewRequest,
@@ -76,6 +79,7 @@ class _FinanceIQAPI(FastAPI):
             RuleCreateRequest,
             RulePatchRequest,
             RulePrioritiesRequest,
+            MappingRequest,
         ):
             if model.__name__ not in schemas:
                 body_schema = model.model_json_schema(
@@ -140,6 +144,7 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
         swagger_ui_oauth2_redirect_url=None,
     )
     app.state.settings = settings
+    app.state.import_admission = ImportAdmission()
     app.state.public_origin = settings.public_origin or "https://localhost:8000"
     app.add_exception_handler(DatabaseError, database_error_handler)
     app.add_exception_handler(HTTPException, http_error_handler)
@@ -152,6 +157,7 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
             API_PREFIX + CATEGORIES_PREFIX,
             API_PREFIX + CATEGORIZATION_RULES_PREFIX,
             API_PREFIX + TRANSACTIONS_PREFIX,
+            API_PREFIX + IMPORTS_PREFIX,
         ),
     )
     app.include_router(create_router())

@@ -8,7 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import and_, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, defer
 
 from financeiq.db.financial_actions import FinancialAction
 from financeiq.modules.imports.models import (
@@ -88,6 +88,7 @@ async def find_repeated_workbook(
             batch.source_code == SOURCE_CODE,
             batch.file_sha256 == file_sha256,
         )
+        .options(defer(attempt.preview_plan))
     )
     row = (await session.execute(statement)).tuples().one_or_none()
     if row is None:

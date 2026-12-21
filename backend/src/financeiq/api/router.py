@@ -9,6 +9,7 @@ from financeiq.modules.categories.router import router as categories_router
 from financeiq.modules.categories.rule_router import (
     router as categorization_rules_router,
 )
+from financeiq.modules.imports.router import router as imports_router
 from financeiq.modules.transactions.router import router as transactions_router
 
 API_PREFIX = "/api/v1"
@@ -22,4 +23,5 @@ def create_router() -> APIRouter:
     router.include_router(categories_router)
     router.include_router(categorization_rules_router)
     router.include_router(transactions_router)
+    router.include_router(imports_router)
     return router

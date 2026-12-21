@@ -27,11 +27,28 @@ def decode_json(body: bytes) -> object:
 
 
 async def read_json_model[Model: BaseModel](
-    request: Request, model: type[Model]
+    request: Request, model: type[Model], *, max_bytes: int | None = None
 ) -> Model:
-    await require_json_content_type(request)
+    if max_bytes is None:
+        await require_json_content_type(request)
     try:
-        body = await request.body()
+        if max_bytes is None:
+            body = await request.body()
+        else:
+            content_type = request.headers.get("content-type")
+            if (
+                content_type is not None
+                and content_type.partition(";")[0].strip().lower() != "application/json"
+            ):
+                raise HTTPException(status_code=415)
+            buffer = bytearray()
+            async for chunk in request.stream():
+                if content_type is None and chunk:
+                    raise HTTPException(status_code=415)
+                if len(buffer) + len(chunk) > max_bytes:
+                    raise HTTPException(status_code=413)
+                buffer.extend(chunk)
+            body = bytes(buffer)
         data = decode_json(body) if body else None
     except ClientDisconnect, RecursionError, ValueError:
         raise HTTPException(status_code=400) from None

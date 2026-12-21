@@ -17,6 +17,8 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from tests.support.money_manager_xlsx import build_workbook
+
 ROOT = Path(__file__).resolve().parents[3]
 pytestmark = pytest.mark.compose
 
@@ -202,6 +204,47 @@ class ComposeIntegrationTests(unittest.TestCase):
         path.write_text(value, encoding="utf-8")
         path.chmod(0o444)
 
+    def check_large_import_preview(
+        self, client: httpx.Client, headers: dict[str, str]
+    ) -> None:
+        accounts = []
+        for name in ("Preview Wallet", "Preview Savings"):
+            account = client.post(
+                "/api/v1/accounts", headers=headers, json={"name": name}
+            )
+            self.assertEqual(account.status_code, 201, account.text)
+            accounts.append(account.json()["id"])
+        response = client.post(
+            "/api/v1/imports",
+            headers=headers,
+            timeout=40,
+            files={"file": ("sample.xlsx", build_workbook("movement_count_limit"))},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        path = response.headers["location"]
+        draft = response.json()
+        self.assertEqual(draft["summary"]["source_row_count"], 10_000)
+        self.assertEqual(draft["summary"]["movement_count"], 20_000)
+        mappings = client.get(path + "/mappings").json()["items"]
+        mapped = client.put(
+            path + "/mappings",
+            headers=headers,
+            timeout=40,
+            json={
+                "expected_preview_version": draft["preview_version"],
+                "mappings": [
+                    {"mapping_id": mapping["mapping_id"], "account_id": account_id}
+                    for mapping, account_id in zip(mappings, accounts, strict=True)
+                ],
+            },
+        )
+        self.assertEqual(mapped.status_code, 200, mapped.text)
+        self.assertEqual(mapped.json()["summary"]["pending_count"], 20_000)
+        page = client.get(path + "/rows", params={"limit": 1})
+        self.assertEqual(page.status_code, 200, page.text)
+        self.assertEqual(len(page.json()["items"][0]["movements"]), 2)
+        self.assertEqual(self.sql("SELECT count(*) FROM transactions"), "0")
+
     def test_lifecycle_readiness_persistence_and_migration_failure(self) -> None:
         self.up()
         self.assertEqual(self.sql("SHOW log_error_verbosity"), "terse")
@@ -248,6 +291,7 @@ class ComposeIntegrationTests(unittest.TestCase):
                 updated.json(), registration.json() | {"timezone": "Europe/Saratov"}
             )
             self.assertEqual(client.get(auth_url + "/me").json(), updated.json())
+            self.check_large_import_preview(client, origin | {"X-CSRF-Token": csrf})
             logout = client.post(
                 auth_url + "/logout", headers=origin | {"X-CSRF-Token": csrf}
             )

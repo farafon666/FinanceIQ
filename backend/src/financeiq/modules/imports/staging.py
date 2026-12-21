@@ -14,6 +14,7 @@ from financeiq.modules.imports.deadline import limit_preview_database_wait
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
 from financeiq.modules.imports.models import ImportAttempt
 from financeiq.modules.imports.normalization import StagedRow, normalize_workbook_row
+from financeiq.modules.imports.preview_schemas import Diagnostic
 from financeiq.modules.imports.staging_repository import (
     StagingConflict,
     check_workbook_identity,
@@ -106,6 +107,9 @@ class _Staging:
             if isinstance(result, ParserIssue):
                 attempt.status = "rejected"
                 attempt.error_code = result.code.value
+                attempt.preview_plan = {
+                    "issue": Diagnostic.from_parser(result).model_dump(mode="json")
+                }
                 return
             counts = await staging_counts(self.session, attempt)
             if counts != (result.source_rows, result.movements):
