@@ -4,25 +4,34 @@ import asyncio
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from time import monotonic
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+from financeiq.db.session import create_session_factory, transaction
 from financeiq.main import create_app
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
 from financeiq.modules.imports import preview, staging
+from financeiq.modules.imports import router as import_router
 from financeiq.modules.imports.models import ImportAttempt
-from financeiq.modules.imports.preview_repository import persist_mapping_choices
-from financeiq.modules.imports.upload import ReceivedWorkbook
+from financeiq.modules.imports.preview_repository import (
+    PreviewConflict,
+    PreviewNotFound,
+    persist_mapping_choices,
+)
+from financeiq.modules.imports.preview_schemas import Preview
+from financeiq.modules.imports.upload import ReceivedWorkbook, receive_workbook
 from financeiq.modules.imports.xlsx_parser import parse_workbook
 from financeiq.modules.imports.xlsx_types import WorkbookEvent
-from tests.support.financial import book, cancel
+from tests.support.financial import book, cancel, classify
 from tests.support.money_manager_xlsx import (
     build_workbook,
     workbook_with_repeated_purchases,
@@ -113,6 +122,367 @@ async def account(client: httpx.AsyncClient, name: str) -> str:
     )
     assert response.status_code == 201, response.text
     return str(response.json()["id"])
+
+
+async def verify_preview(
+    engine: AsyncEngine,
+    owner: UUID,
+    published: Preview,
+    *,
+    confirm_source: bool = True,
+) -> preview.VerifiedImportPlan:
+    assert published.preview_digest is not None
+    assert published.preview_version is not None
+    async with create_session_factory(engine)() as session, transaction(session):
+        return await preview.verify_confirm_preview(
+            session,
+            user_id=owner,
+            attempt_id=published.attempt_id,
+            expected_preview_version=published.preview_version,
+            preview_digest=published.preview_digest,
+            confirm_source=confirm_source,
+            deadline=monotonic() + 10,
+        )
+
+
+async def map_approved_workbook(
+    client: httpx.AsyncClient, target: UUID
+) -> tuple[str, Preview, list[dict[str, str]]]:
+    response = await upload(client, "approved")
+    assert response.status_code == 201, response.text
+    path = response.headers["location"]
+    mappings = [
+        {"mapping_id": item["mapping_id"], "account_id": str(target)}
+        for item in (await client.get(f"{path}/mappings")).json()["items"]
+    ]
+    mapped = await client.put(
+        f"{path}/mappings",
+        headers=headers(client),
+        json={
+            "expected_preview_version": response.json()["preview_version"],
+            "mappings": mappings,
+        },
+    )
+    assert mapped.status_code == 200, mapped.text
+    return path, Preview.model_validate(mapped.json()), mappings
+
+
+async def wait_for_confirm_lock(
+    holder: AsyncConnection, task: asyncio.Task[None]
+) -> None:
+    async with asyncio.timeout(4):
+        while not await holder.scalar(
+            text("""
+            SELECT EXISTS (SELECT 1 FROM pg_locks
+                WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))
+        """)
+        ):
+            assert not task.done(), "Confirm check did not wait for the owner lock."
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "source",
+        "candidate",
+        "archive",
+        "category",
+        "unrelated_rule",
+        "legacy",
+        "fingerprint",
+    ],
+)
+async def test_confirm_rechecks_saved_preview(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    change: str,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Main"))
+    path, published, mappings = await map_approved_workbook(client, target)
+    async with financial_engine.connect() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        other = await connection.scalar(
+            text("SELECT id FROM users WHERE id<>:id"), {"id": owner}
+        )
+    assert isinstance(owner, UUID)
+    assert isinstance(other, UUID)
+    checked = await verify_preview(financial_engine, owner, published)
+    assert len(checked.movements) == 7
+    assert {movement.decision for movement in checked.movements} == {"insert"}
+    with pytest.raises(PreviewNotFound):
+        await verify_preview(financial_engine, other, published)
+    with pytest.raises(PreviewNotFound):
+        await verify_preview(
+            financial_engine,
+            owner,
+            published.model_copy(update={"attempt_id": uuid4()}),
+        )
+    with pytest.raises(PreviewConflict, match="preview_unavailable"):
+        await verify_preview(financial_engine, owner, published, confirm_source=False)
+    with pytest.raises(PreviewConflict, match="stale_preview"):
+        await verify_preview(
+            financial_engine,
+            owner,
+            published.model_copy(update={"preview_digest": "00" * 32}),
+        )
+    with pytest.raises(PreviewConflict, match="stale_preview"):
+        await verify_preview(
+            financial_engine, owner, published.model_copy(update={"preview_version": 1})
+        )
+
+    if change == "archive":
+        archived = await client.post(
+            f"/api/v1/accounts/{target}/archive",
+            headers=headers(client),
+            json={"request_id": str(uuid4())},
+        )
+        assert archived.status_code == 200, archived.text
+    elif change in ("category", "unrelated_rule"):
+        async with financial_engine.connect() as connection:
+            category = await connection.scalar(
+                text(
+                    "SELECT id FROM categories WHERE user_id=:id AND kind='expense' LIMIT 1"
+                ),
+                {"id": owner},
+            )
+        rule = await client.post(
+            "/api/v1/categorization-rules",
+            headers=headers(client),
+            json={
+                "category_id": str(category),
+                "pattern": "Продукты" if change == "category" else "Unrelated expense",
+                "priority": 1,
+            },
+        )
+        assert rule.status_code == 201, rule.text
+    elif change == "candidate":
+        async with asyncio.TaskGroup() as tasks:
+            async with financial_engine.begin() as connection:
+                await book(connection, ("-1000.00",), owner=owner, account=target)
+
+                async def expect_stale() -> None:
+                    with pytest.raises(PreviewConflict, match="stale_preview"):
+                        await verify_preview(financial_engine, owner, published)
+
+                task = tasks.create_task(expect_stale())
+                await wait_for_confirm_lock(connection, task)
+    else:
+        async with financial_engine.begin() as connection:
+            if change == "legacy":
+                await connection.execute(
+                    text("""
+                        UPDATE import_attempts
+                        SET preview_plan=preview_plan-'source_digest',
+                            preview_version=preview_version+1, preview_digest=:digest
+                        WHERE id=:id
+                    """),
+                    {"id": published.attempt_id, "digest": b"\x02" * 32},
+                )
+            elif change == "fingerprint":
+                await connection.execute(
+                    text("""
+                        UPDATE import_movements SET fingerprint=:fingerprint WHERE attempt_id=:id
+                    """),
+                    {"id": published.attempt_id, "fingerprint": bytes(32)},
+                )
+            else:
+                await connection.execute(
+                    text("""
+                        UPDATE import_rows SET source_values=source_values || '{"tags":"changed"}'
+                        WHERE attempt_id=:id AND sheet_name='Расходы'
+                    """),
+                    {"id": published.attempt_id},
+                )
+    current = Preview.model_validate((await client.get(path)).json())
+    async with financial_engine.connect() as connection:
+        financial_count = await connection.scalar(
+            text("SELECT count(*) FROM financial_actions")
+        )
+    if change == "unrelated_rule":
+        assert await verify_preview(financial_engine, owner, current) == checked
+    else:
+        with pytest.raises(PreviewConflict, match="stale_preview"):
+            await verify_preview(financial_engine, owner, current)
+    assert Preview.model_validate((await client.get(path)).json()) == current
+    async with financial_engine.connect() as connection:
+        assert (
+            await connection.scalar(text("SELECT count(*) FROM financial_actions"))
+            == financial_count
+        )
+    if change in ("legacy", "fingerprint"):
+        refreshed = await client.put(
+            f"{path}/mappings",
+            headers=headers(client),
+            json={
+                "mappings": mappings,
+                "expected_preview_version": current.preview_version,
+            },
+        )
+        assert refreshed.status_code == 200, refreshed.text
+        updated = Preview.model_validate(refreshed.json())
+        assert (updated.preview_digest != current.preview_digest) == (
+            change == "legacy"
+        )
+        assert updated.expires_at == current.expires_at
+        await verify_preview(financial_engine, owner, updated)
+
+
+async def test_confirm_accepts_all_links_and_rejects_changed_candidate(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Main"))
+    path, published, mappings = await map_approved_workbook(client, target)
+    all_movements = [
+        move
+        for row in (await client.get(f"{path}/rows")).json()["items"]
+        for move in row["movements"]
+    ]
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        books = [
+            await book(
+                connection,
+                (move["amount"],),
+                owner=owner,
+                account=target,
+                occurred_on=move["occurred_on"],
+            )
+            for move in all_movements
+        ]
+    mapped = await client.put(
+        f"{path}/mappings",
+        headers=headers(client),
+        json={
+            "expected_preview_version": published.preview_version,
+            "mappings": mappings,
+        },
+    )
+    assert mapped.status_code == 200, mapped.text
+    pending = Preview.model_validate(mapped.json())
+    with pytest.raises(PreviewConflict, match="preview_unavailable"):
+        await verify_preview(financial_engine, owner, pending)
+    saved = await client.patch(
+        f"{path}/decisions",
+        headers=headers(client),
+        json={
+            "expected_preview_version": pending.preview_version,
+            "decisions": [
+                {
+                    "movement_id": move["movement_id"],
+                    "decision": "link",
+                    "fact_id": str(origin.facts[0]),
+                }
+                for move, origin in zip(all_movements, books, strict=True)
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    ready = Preview.model_validate(saved.json())
+    result = await verify_preview(financial_engine, owner, ready)
+    assert {movement.decision for movement in result.movements} == {"link"}
+    assert {movement.selected_fact_id for movement in result.movements} == {
+        origin.facts[0] for origin in books
+    }
+    async with financial_engine.connect() as connection:
+        assert await connection.scalar(
+            text("SELECT count(*) FROM transactions")
+        ) == len(books)
+        assert await connection.scalar(
+            text("SELECT count(*) FROM financial_actions")
+        ) == len(books)
+
+    async with financial_engine.begin() as connection:
+        await classify(connection, books[0], books[0].facts[0])
+    with pytest.raises(PreviewConflict, match="stale_preview"):
+        await verify_preview(financial_engine, owner, ready)
+
+    refreshed = await client.put(
+        f"{path}/mappings",
+        headers=headers(client),
+        json={"expected_preview_version": ready.preview_version, "mappings": mappings},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    saved = await client.patch(
+        f"{path}/decisions",
+        headers=headers(client),
+        json={
+            "expected_preview_version": refreshed.json()["preview_version"],
+            "decisions": [
+                {
+                    "movement_id": all_movements[0]["movement_id"],
+                    "decision": "link",
+                    "fact_id": str(books[0].facts[0]),
+                },
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    ready = Preview.model_validate(saved.json())
+    await verify_preview(financial_engine, owner, ready)
+    async with financial_engine.begin() as connection:
+        await cancel(connection, books[0])
+    with pytest.raises(PreviewConflict, match="stale_preview"):
+        await verify_preview(financial_engine, owner, ready)
+
+
+async def test_confirm_rejects_preview_expired_while_waiting(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @asynccontextmanager
+    async def near_expiry(
+        content_type: str | None, stream: AsyncIterator[bytes]
+    ) -> AsyncIterator[ReceivedWorkbook]:
+        async with receive_workbook(content_type, stream) as workbook:
+            async with financial_engine.connect() as connection:
+                now = await connection.scalar(text("SELECT clock_timestamp()"))
+            assert isinstance(now, datetime)
+            yield replace(
+                workbook, received_at=now - timedelta(days=1) + timedelta(seconds=8)
+            )
+
+    monkeypatch.setattr(import_router, "receive_workbook", near_expiry)
+    client, _ = clients
+    target = UUID(await account(client, "Main"))
+    path, published, _ = await map_approved_workbook(client, target)
+    async with asyncio.TaskGroup() as tasks:
+        async with financial_engine.begin() as holder:
+            owner = await holder.scalar(
+                text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+            )
+            assert isinstance(owner, UUID)
+            await holder.execute(
+                text("SELECT public.lock_financial_owner(:id)"), {"id": owner}
+            )
+            assert await holder.scalar(
+                text("SELECT clock_timestamp() < :expiry"),
+                {"expiry": published.expires_at},
+            )
+
+            async def expect_expiry() -> None:
+                with pytest.raises(PreviewConflict, match="preview_unavailable"):
+                    await verify_preview(financial_engine, owner, published)
+
+            task = tasks.create_task(expect_expiry())
+            await wait_for_confirm_lock(holder, task)
+            await holder.execute(
+                text("""
+                    SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+                        (CAST(:expiry AS timestamptz) - clock_timestamp()))))
+            """),
+                {"expiry": published.expires_at},
+            )
+    assert (await client.get(path)).json()["status"] == "expired"
 
 
 async def test_import_publishes_and_remaps_without_financial_changes(
@@ -514,6 +884,10 @@ async def test_match_decisions_are_atomic_and_retained_by_unchanged_group(
     assert current["summary"]["pending_count"] == 0
     assert current["summary"]["proposed_insert_count"] == 3
     assert current["summary"]["required_actions"] == ["confirm_source"]
+    verified = await verify_preview(
+        financial_engine, purchase.owner, Preview.model_validate(current)
+    )
+    assert {movement.decision for movement in verified.movements} == {"insert", "link"}
     assert (await upload(client, workbook)).json() == current
     same = await client.patch(
         f"{path}/decisions",

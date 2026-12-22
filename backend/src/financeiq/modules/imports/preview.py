@@ -3,13 +3,15 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import date
+from decimal import Decimal
 from hashlib import sha256
 from time import monotonic
 from typing import Literal, cast
 from uuid import UUID
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,23 +36,29 @@ from financeiq.modules.imports.matching import (
 )
 from financeiq.modules.imports.matching_repository import read_active_match_facts
 from financeiq.modules.imports.preview_decisions import (
+    InvalidMatchDecision,
     apply_match_decisions,
     retain_match_decisions,
+    saved_match_choices,
     suggest_insert_category,
     summarize_match_decisions,
 )
 from financeiq.modules.imports.preview_repository import (
     AttemptView,
     PreviewConflict,
+    PreviewNotFound,
+    StagedSource,
     admit_workbook,
     list_mappings,
     lock_attempt,
     persist_mapping_choices,
     read_attempt,
     read_preview_plan,
+    read_staged_source,
     summarize_staging,
 )
 from financeiq.modules.imports.preview_schemas import (
+    CategoryProposal,
     Diagnostic,
     MappingItem,
     MappingRequest,
@@ -90,6 +98,28 @@ class InvalidPreviewMappings(ValueError):
         self.issues = issues
 
 
+@dataclass(frozen=True)
+class VerifiedImportMovement:
+    movement_id: UUID
+    account_id: UUID
+    occurred_on: date
+    amount: Decimal
+    source_comment: str
+    decision: Literal["insert", "link"]
+    selected_fact_id: UUID | None
+    kind: TransactionKind
+    category: CategoryProposal | None
+
+
+@dataclass(frozen=True)
+class VerifiedImportPlan:
+    batch_id: UUID
+    attempt_id: UUID
+    preview_version: int
+    preview_digest: bytes
+    movements: tuple[VerifiedImportMovement, ...]
+
+
 @asynccontextmanager
 async def _preview_timer(deadline: float) -> AsyncIterator[asyncio.Timeout]:
     remaining_preview_time(deadline)
@@ -104,18 +134,26 @@ async def _preview_timer(deadline: float) -> AsyncIterator[asyncio.Timeout]:
 
 
 @asynccontextmanager
+async def _preview_database_budget(
+    session: AsyncSession, deadline: float
+) -> AsyncIterator[None]:
+    try:
+        await limit_preview_database_wait(session, deadline)
+        yield
+        await limit_preview_database_wait(session, deadline)
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) not in ("57014", "55P03"):
+            raise
+        raise ParseWorkerError(ParseFailure.TIMEOUT) from None
+
+
+@asynccontextmanager
 async def _preview_transaction(
     session: AsyncSession, deadline: float, *, snapshot: bool = False
 ) -> AsyncIterator[None]:
     async with transaction(session, read_only_snapshot=snapshot):
-        try:
-            await limit_preview_database_wait(session, deadline)
+        async with _preview_database_budget(session, deadline):
             yield
-            await limit_preview_database_wait(session, deadline)
-        except DBAPIError as error:
-            if getattr(error.orig, "sqlstate", None) not in ("57014", "55P03"):
-                raise
-            raise ParseWorkerError(ParseFailure.TIMEOUT) from None
 
 
 def build_response(view: AttemptView) -> Preview:
@@ -180,6 +218,10 @@ def _digest(view: AttemptView, version: int, content_hash: str) -> bytes:
     ).digest()
 
 
+def _content_hash(plan: dict[str, JsonValue]) -> str:
+    return sha256(canonical_financial_json(plan)).hexdigest()
+
+
 def _publish(
     view: AttemptView,
     plan: dict[str, JsonValue],
@@ -188,7 +230,7 @@ def _publish(
     first: bool = False,
 ) -> int:
     record = view.record
-    digest_input = sha256(canonical_financial_json(plan)).hexdigest()
+    digest_input = _content_hash(plan)
     version = record.preview_version
     found = _digest(view, version, digest_input)
     remaining_preview_time(deadline)
@@ -322,6 +364,7 @@ def _build_mapped_plan(
     rules: tuple[MatchingRule, ...],
     mappings: Sequence[MappingItem],
     chosen: dict[UUID, UUID],
+    source_digest: str,
     deadline: float,
 ) -> tuple[dict[str, JsonValue], list[tuple[UUID, UUID, bytes]]]:
     assignments: list[tuple[UUID, UUID, bytes]] = []
@@ -425,6 +468,7 @@ def _build_mapped_plan(
             },
         }
     return {
+        "source_digest": source_digest,
         "mappings": {
             str(item.mapping_id): str(chosen[item.mapping_id]) for item in mappings
         },
@@ -445,6 +489,29 @@ def _require_editable_preview(
     if summary.invalid_row_count or not summary.movement_count:
         raise PreviewConflict("preview_unavailable")
     return summary
+
+
+async def _load_mapped_inputs(
+    session: AsyncSession,
+    view: AttemptView,
+    mappings: Sequence[MappingItem],
+    chosen: dict[UUID, UUID],
+    deadline: float,
+) -> tuple[StagedSource, WorkbookMatches, tuple[MatchingRule, ...]]:
+    await limit_preview_database_wait(session, deadline)
+    source = await read_staged_source(session, view.record, deadline=deadline)
+    matches = await match_staged_movements(
+        session,
+        user_id=view.record.user_id,
+        attempt_id=view.record.id,
+        deadline=deadline,
+        selections=[
+            AccountMappingSelection(item.source_account_name, chosen[item.mapping_id])
+            for item in mappings
+        ],
+    )
+    rules = await load_matching_rules(session, user_id=view.record.user_id)
+    return source, matches, rules
 
 
 async def change_mappings(
@@ -469,17 +536,8 @@ async def change_mappings(
             mappings = await list_mappings(session, user_id, attempt_id)
             chosen = _selections(request, mappings)
             try:
-                matches = await match_staged_movements(
-                    session,
-                    user_id=user_id,
-                    attempt_id=attempt_id,
-                    deadline=deadline,
-                    selections=[
-                        AccountMappingSelection(
-                            item.source_account_name, chosen[item.mapping_id]
-                        )
-                        for item in mappings
-                    ],
+                source, matches, rules = await _load_mapped_inputs(
+                    session, view, mappings, chosen, deadline
                 )
             except InvalidAccountMappings as error:
                 by_name = {
@@ -497,8 +555,9 @@ async def change_mappings(
                 ) from None
             except MatchingUnavailable:
                 raise PreviewConflict("preview_unavailable") from None
-            rules = await load_matching_rules(session, user_id=user_id)
-        plan, prepared = _build_mapped_plan(matches, rules, mappings, chosen, deadline)
+        plan, prepared = _build_mapped_plan(
+            matches, rules, mappings, chosen, source.digest, deadline
+        )
         retain_match_decisions(previous, plan, rules, deadline)
         summarize_match_decisions(plan, summary)
 
@@ -524,7 +583,10 @@ async def change_mappings(
             )
             _require_editable_preview(view, request.expected_preview_version)
             version = _publish(view, plan, deadline)
-            if version != request.expected_preview_version:
+            if (
+                version != request.expected_preview_version
+                or not source.has_assignments(prepared)
+            ):
                 await persist_mapping_choices(
                     session,
                     view.record,
@@ -582,3 +644,110 @@ async def change_match_decisions(
         summarize_match_decisions(plan, summary)
         _publish(view, plan, deadline)
         return build_response(replace(view, summary=summary.model_dump(mode="json")))
+
+
+async def verify_confirm_preview(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    attempt_id: UUID,
+    expected_preview_version: int,
+    preview_digest: str,
+    confirm_source: bool,
+    deadline: float,
+) -> VerifiedImportPlan:
+    """Verify a new Confirm in the caller's READ COMMITTED write transaction."""
+    async with _preview_timer(deadline), _preview_database_budget(session, deadline):
+        await lock_financial_owner(session, user_id)
+        await read_attempt(session, user_id, attempt_id)
+        mappings = await list_mappings(session, user_id, attempt_id)
+        chosen = {
+            item.mapping_id: item.account_id
+            for item in mappings
+            if item.account_id is not None
+        }
+        try:
+            await limit_preview_database_wait(session, deadline)
+            view = await lock_attempt(
+                session, user_id, attempt_id, account_ids=sorted(set(chosen.values()))
+            )
+        except PreviewNotFound:
+            raise
+        except LookupError:
+            raise PreviewConflict("stale_preview") from None
+
+        summary = _require_editable_preview(view, expected_preview_version)
+        if confirm_source is not True or summary.pending_count is None:
+            raise PreviewConflict("preview_unavailable")
+        stored_digest = view.record.preview_digest
+        if stored_digest is None or stored_digest.hex() != preview_digest:
+            raise PreviewConflict("stale_preview")
+        previous = await read_preview_plan(session, user_id, attempt_id)
+        if (
+            len(chosen) != len(mappings)
+            or not isinstance(previous.get("source_digest"), str)
+            or _digest(view, expected_preview_version, _content_hash(previous))
+            != stored_digest
+        ):
+            raise PreviewConflict("stale_preview")
+
+        try:
+            source, matches, rules = await _load_mapped_inputs(
+                session, view, mappings, chosen, deadline
+            )
+        except InvalidAccountMappings:
+            raise PreviewConflict("stale_preview") from None
+        except MatchingUnavailable:
+            raise PreviewConflict("preview_unavailable") from None
+
+        plan, prepared = _build_mapped_plan(
+            matches, rules, mappings, chosen, source.digest, deadline
+        )
+        if not source.has_assignments(prepared):
+            raise PreviewConflict("stale_preview")
+
+        try:
+            apply_match_decisions(plan, saved_match_choices(previous), rules, deadline)
+        except InvalidMatchDecision, PreviewNotFound, ValidationError:
+            raise PreviewConflict("stale_preview") from None
+        summarize_match_decisions(plan, summary)
+        if (
+            _digest(view, expected_preview_version, _content_hash(plan))
+            != stored_digest
+        ):
+            raise PreviewConflict("stale_preview")
+
+        planned_movements = cast(dict[str, JsonValue], plan["movements"])
+        verified: list[VerifiedImportMovement] = []
+        for group in matches.groups:
+            for movement in group.movements:
+                remaining_preview_time(deadline)
+                proposal = MovementProposal.model_validate(
+                    planned_movements[str(movement.id)]
+                )
+                if proposal.decision == "pending":
+                    raise PreviewConflict("preview_unavailable")
+                verified.append(
+                    VerifiedImportMovement(
+                        movement_id=movement.id,
+                        account_id=group.key.account_id,
+                        occurred_on=group.key.occurred_on,
+                        amount=group.key.amount,
+                        source_comment=movement.source_comment,
+                        decision=proposal.decision,
+                        selected_fact_id=proposal.selected_fact_id,
+                        kind=proposal.kind,
+                        category=proposal.category,
+                    )
+                )
+
+        await limit_preview_database_wait(session, deadline)
+        latest = await read_attempt(session, user_id, attempt_id)
+        _require_editable_preview(latest, expected_preview_version)
+        return VerifiedImportPlan(
+            batch_id=view.record.batch_id,
+            attempt_id=attempt_id,
+            preview_version=expected_preview_version,
+            preview_digest=stored_digest,
+            movements=tuple(verified),
+        )

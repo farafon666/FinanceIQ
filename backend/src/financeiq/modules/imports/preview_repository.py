@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from hashlib import sha256
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -15,6 +16,11 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from financeiq.db.financial_actions import FinancialAction
 from financeiq.db.locks import lock_financial_owner, lock_financial_rows
+from financeiq.modules.imports.deadline import remaining_preview_time
+from financeiq.modules.imports.limits import (
+    WORKBOOK_MAX_MOVEMENTS,
+    WORKBOOK_MAX_SOURCE_ROWS,
+)
 from financeiq.modules.imports.matching_repository import (
     SOURCE_CODE,
     find_repeated_workbook,
@@ -40,6 +46,8 @@ from financeiq.modules.imports.preview_schemas import (
 )
 from financeiq.modules.imports.upload import ReceivedWorkbook
 from financeiq.modules.imports.xlsx_types import SheetName
+from financeiq.shared.financial_evidence import canonical_financial_json
+from financeiq.shared.money import format_money
 
 
 class PreviewNotFound(LookupError):
@@ -62,6 +70,18 @@ class AttemptView:
     initial_budget_ms: int | None
     accepted_result: dict[str, JsonValue] | None
     cancellation_id: UUID | None
+
+
+@dataclass(frozen=True)
+class StagedSource:
+    digest: str
+    assignments: dict[UUID, tuple[UUID | None, bytes | None]]
+
+    def has_assignments(self, prepared: Sequence[tuple[UUID, UUID, bytes]]) -> bool:
+        return self.assignments == {
+            identity: (account, fingerprint)
+            for identity, account, fingerprint in prepared
+        }
 
 
 async def admit_workbook(
@@ -199,6 +219,136 @@ async def read_preview_plan(
     if plan is None:
         raise PreviewConflict("preview_unavailable")
     return cast(dict[str, JsonValue], plan)
+
+
+async def read_staged_source(
+    session: AsyncSession, attempt: ImportAttempt, *, deadline: float
+) -> StagedSource:
+    """Check complete staging and bind its contents independently of account choices."""
+    row_count, movement_count = attempt.source_row_count, attempt.movement_count
+    if (
+        row_count is None
+        or not 1 <= row_count <= WORKBOOK_MAX_SOURCE_ROWS
+        or movement_count is None
+        or not 1 <= movement_count <= WORKBOOK_MAX_MOVEMENTS
+        or attempt.excel_date_system not in ("1900", "1904")
+    ):
+        raise PreviewConflict("preview_unavailable")
+    digest = sha256(
+        canonical_financial_json({"excel_date_system": attempt.excel_date_system})
+    )
+    row = ImportRow
+    rows = await session.stream(
+        select(
+            row.id,
+            row.sheet_name,
+            row.row_number,
+            row.source_values,
+            row.raw_payload,
+            row.validation_errors,
+        )
+        .where(row.user_id == attempt.user_id, row.attempt_id == attempt.id)
+        .order_by(row.id)
+        .limit(row_count + 1)
+        .execution_options(yield_per=256)
+    )
+    sides_by_row: dict[UUID, set[str]] = {}
+    try:
+        async for row_id, sheet, number, source, raw, errors in rows.tuples():
+            remaining_preview_time(deadline)
+            if source is None or source.get("format_code") != FORMAT_CODE or errors:
+                raise PreviewConflict("preview_unavailable")
+            sides_by_row[row_id] = (
+                {"outgoing", "incoming"} if sheet == "Переводы" else {"single"}
+            )
+            digest.update(b"\n")
+            digest.update(
+                canonical_financial_json(
+                    {
+                        "row_id": str(row_id),
+                        "sheet": sheet,
+                        "row": number,
+                        "source": cast(dict[str, JsonValue], source),
+                        "diagnostics": cast(JsonValue, raw),
+                    }
+                )
+            )
+    finally:
+        await rows.close()
+    if len(sides_by_row) != row_count:
+        raise PreviewConflict("preview_unavailable")
+
+    movement, mapping = ImportMovement, ImportAccountMapping
+    movements = await session.execute(
+        select(
+            movement.id,
+            movement.row_id,
+            movement.mapping_id,
+            mapping.source_account_name,
+            movement.side,
+            movement.occurred_on,
+            movement.amount,
+            movement.source_comment,
+            movement.account_id,
+            movement.fingerprint,
+        )
+        .join(
+            mapping,
+            and_(
+                mapping.user_id == movement.user_id,
+                mapping.attempt_id == movement.attempt_id,
+                mapping.id == movement.mapping_id,
+            ),
+        )
+        .where(movement.user_id == attempt.user_id, movement.attempt_id == attempt.id)
+        .order_by(movement.id)
+        .limit(movement_count + 1)
+    )
+    assignments: dict[UUID, tuple[UUID | None, bytes | None]] = {}
+    for (
+        identity,
+        row_id,
+        mapping_id,
+        name,
+        side,
+        day,
+        amount,
+        comment,
+        account,
+        fingerprint,
+    ) in movements.tuples():
+        remaining_preview_time(deadline)
+        sides = sides_by_row.get(row_id)
+        if (
+            sides is None
+            or side not in sides
+            or day is None
+            or amount is None
+            or comment is None
+            or (side == "outgoing" and amount >= 0)
+            or (side == "incoming" and amount <= 0)
+        ):
+            raise PreviewConflict("preview_unavailable")
+        sides.remove(side)
+        digest.update(b"\n")
+        digest.update(
+            canonical_financial_json(
+                {
+                    "movement_id": str(identity),
+                    "row_id": str(row_id),
+                    "mapping_id": str(mapping_id),
+                    "source_account": name,
+                    "side": side,
+                    "occurred_on": day.isoformat(),
+                    "amount": format_money(amount),
+                    "comment": comment,
+                }
+            )
+        )
+        assignments[identity] = (account, fingerprint)
+    if len(assignments) != movement_count or any(sides_by_row.values()):
+        raise PreviewConflict("preview_unavailable")
+    return StagedSource(digest.hexdigest(), assignments)
 
 
 async def summarize_staging(

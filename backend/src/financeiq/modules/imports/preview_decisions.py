@@ -15,6 +15,7 @@ from financeiq.modules.imports.matching_repository import MovementKey
 from financeiq.modules.imports.preview_repository import PreviewNotFound
 from financeiq.modules.imports.preview_schemas import (
     CategoryProposal,
+    InsertChoice,
     LinkChoice,
     MatchChoice,
     MatchDecisionIssue,
@@ -47,6 +48,26 @@ def suggest_insert_category(
 
 def _movements(plan: dict[str, JsonValue]) -> dict[str, dict[str, JsonValue]]:
     return cast(dict[str, dict[str, JsonValue]], plan.get("movements", {}))
+
+
+def saved_match_choices(plan: dict[str, JsonValue]) -> list[MatchChoice]:
+    choices: list[MatchChoice] = []
+    for identity, movement in _movements(plan).items():
+        if movement["decision"] == "link":
+            choices.append(
+                LinkChoice.model_validate(
+                    {
+                        "movement_id": identity,
+                        "decision": "link",
+                        "fact_id": movement.get("selected_fact_id"),
+                    }
+                )
+            )
+        elif (
+            movement["decision"] == "insert" and movement["match_group_id"] is not None
+        ):
+            choices.append(InsertChoice(movement_id=UUID(identity), decision="insert"))
+    return choices
 
 
 def _apply_decision(
@@ -180,7 +201,9 @@ def retain_match_decisions(
     unchanged: dict[str, bool] = {}
     for identity, old in resolved.items():
         remaining_preview_time(deadline)
-        movement = movements[identity]
+        movement = movements.get(identity)
+        if movement is None:
+            continue
         old_group, group = str(old["match_group_id"]), str(movement["match_group_id"])
         if old_group not in unchanged:
             unchanged[old_group] = (
