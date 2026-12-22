@@ -100,6 +100,7 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/imports",
                         "/api/v1/imports/attempts/{attempt_id}/preview",
                         "/api/v1/imports/attempts/{attempt_id}/preview/mappings",
+                        "/api/v1/imports/attempts/{attempt_id}/preview/decisions",
                         "/api/v1/imports/attempts/{attempt_id}/preview/rows",
                         "/api/v1/imports/attempts/{attempt_id}/preview/matches/{group_id}",
                         "/api/v1/imports/attempts/{attempt_id}/preview/matches/{group_id}/{fact_id}/observations",

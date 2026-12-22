@@ -40,7 +40,10 @@ from financeiq.modules.categories.schemas import (
     RulePatchRequest,
     RulePrioritiesRequest,
 )
-from financeiq.modules.imports.preview_schemas import MappingRequest
+from financeiq.modules.imports.preview_schemas import (
+    MappingRequest,
+    MatchDecisionsRequest,
+)
 from financeiq.modules.imports.router import IMPORTS_PREFIX
 from financeiq.modules.imports.upload import ImportAdmission
 from financeiq.modules.transactions.router import TRANSACTIONS_PREFIX
@@ -80,6 +83,7 @@ class _FinanceIQAPI(FastAPI):
             RulePatchRequest,
             RulePrioritiesRequest,
             MappingRequest,
+            MatchDecisionsRequest,
         ):
             if model.__name__ not in schemas:
                 body_schema = model.model_json_schema(

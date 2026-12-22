@@ -123,6 +123,25 @@ class MovementKey:
     amount: Decimal
 
 
+async def read_active_match_facts(
+    session: AsyncSession, user_id: UUID, fact_ids: Sequence[UUID]
+) -> dict[UUID, tuple[MovementKey, int]]:
+    fact = Transaction
+    rows = await session.execute(
+        select(
+            fact.id, fact.account_id, fact.occurred_on, fact.amount, fact.revision
+        ).where(
+            fact.user_id == user_id,
+            fact.id.in_(fact_ids),
+            fact.cancelled_by_id.is_(None),
+        )
+    )
+    return {
+        identity: (MovementKey(account_id, day, amount), revision)
+        for identity, account_id, day, amount, revision in rows.tuples()
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class MatchingMovement:
     id: UUID

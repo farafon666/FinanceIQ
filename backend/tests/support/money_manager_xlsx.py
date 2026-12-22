@@ -604,3 +604,7 @@ CASES: Mapping[str, WorkbookCase] = MappingProxyType(
 def build_workbook(case_id: str) -> bytes:
     """Build only the named input, leaving the approved example untouched."""
     return CASES[case_id].factory()
+
+
+def workbook_with_repeated_purchases() -> bytes:
+    return _generate(lambda workbook: _repeat_rows(workbook.rows(1), 2))

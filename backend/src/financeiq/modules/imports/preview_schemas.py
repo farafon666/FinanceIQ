@@ -30,6 +30,39 @@ class MappingRequest(BaseModel):
     mappings: Annotated[list[MappingChoice], Field(max_length=WORKBOOK_MAX_MOVEMENTS)]
 
 
+class _MovementChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    movement_id: UUID
+
+
+class InsertChoice(_MovementChoice):
+    decision: Literal["insert"]
+
+
+class PendingChoice(_MovementChoice):
+    decision: Literal["pending"]
+
+
+class LinkChoice(_MovementChoice):
+    decision: Literal["link"]
+    fact_id: UUID
+
+
+type MatchChoice = Annotated[
+    InsertChoice | PendingChoice | LinkChoice, Field(discriminator="decision")
+]
+
+
+class MatchDecisionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_preview_version: Annotated[int, Field(strict=True, gt=0)]
+    decisions: Annotated[
+        list[MatchChoice], Field(min_length=1, max_length=WORKBOOK_MAX_MOVEMENTS)
+    ]
+
+
 class Diagnostic(BaseModel):
     code: str
     reason: str
@@ -51,6 +84,10 @@ class Diagnostic(BaseModel):
             field=issue.field,
             side=issue.side,
         )
+
+
+class MatchDecisionIssue(Diagnostic):
+    movement_id: UUID
 
 
 class PreviewTotals(BaseModel):
@@ -98,7 +135,8 @@ class CategoryProposal(BaseModel):
 
 
 class MovementProposal(BaseModel):
-    decision: Literal["insert", "pending"]
+    decision: Literal["insert", "pending", "link"]
+    selected_fact_id: UUID | None = None
     kind: TransactionKind
     category: CategoryProposal | None = None
     match_group_id: int | None

@@ -187,6 +187,20 @@ async def lock_attempt(
     return await read_attempt(session, user_id, attempt_id)
 
 
+async def read_preview_plan(
+    session: AsyncSession, user_id: UUID, attempt_id: UUID
+) -> dict[str, JsonValue]:
+    attempt = ImportAttempt
+    plan = await session.scalar(
+        select(attempt.preview_plan).where(
+            attempt.user_id == user_id, attempt.id == attempt_id
+        )
+    )
+    if plan is None:
+        raise PreviewConflict("preview_unavailable")
+    return cast(dict[str, JsonValue], plan)
+
+
 async def summarize_staging(
     session: AsyncSession, attempt: ImportAttempt
 ) -> PreviewSummary:

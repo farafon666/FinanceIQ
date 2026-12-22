@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from hashlib import sha256
 from time import monotonic
 from typing import Literal, cast
@@ -15,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from financeiq.db.locks import lock_financial_owner
 from financeiq.db.session import session_scope, transaction
 from financeiq.modules.accounts.queries import active_rub_account_ids
-from financeiq.modules.categories.domain import MatchingRule, find_first_match
+from financeiq.modules.categories.domain import MatchingRule
 from financeiq.modules.categories.rule_service import load_matching_rules
 from financeiq.modules.imports.deadline import (
     limit_preview_database_wait,
@@ -31,6 +32,13 @@ from financeiq.modules.imports.matching import (
     WorkbookMatches,
     match_staged_movements,
 )
+from financeiq.modules.imports.matching_repository import read_active_match_facts
+from financeiq.modules.imports.preview_decisions import (
+    apply_match_decisions,
+    retain_match_decisions,
+    suggest_insert_category,
+    summarize_match_decisions,
+)
 from financeiq.modules.imports.preview_repository import (
     AttemptView,
     PreviewConflict,
@@ -39,13 +47,14 @@ from financeiq.modules.imports.preview_repository import (
     lock_attempt,
     persist_mapping_choices,
     read_attempt,
+    read_preview_plan,
     summarize_staging,
 )
 from financeiq.modules.imports.preview_schemas import (
-    CategoryProposal,
     Diagnostic,
     MappingItem,
     MappingRequest,
+    MatchDecisionsRequest,
     MovementProposal,
     Preview,
     PreviewStatus,
@@ -309,7 +318,6 @@ def _selections(
 
 
 def _build_mapped_plan(
-    summary: PreviewSummary,
     matches: WorkbookMatches,
     rules: tuple[MatchingRule, ...],
     mappings: Sequence[MappingItem],
@@ -325,7 +333,6 @@ def _build_mapped_plan(
         for movement in group.movements
         if movement.side != "single"
     }
-    proposed = 0
     for group_id, group in enumerate(matches.groups, 1):
         remaining_preview_time(deadline)
         account_id = group.key.account_id
@@ -359,14 +366,9 @@ def _build_mapped_plan(
                     transfer_actions.append("confirm_single")
                 elif movement.side == "incoming":
                     transfer_actions.append("confirm_single")
-            rule = (
-                find_first_match(rules, kind=kind, description=movement.source_comment)
-                if group.proposal == "insert"
-                else None
-            )
             category = (
-                CategoryProposal(category_id=rule.category_id, rule_id=rule.rule_id)
-                if rule
+                suggest_insert_category(rules, kind, movement.source_comment)
+                if group.proposal == "insert"
                 else None
             )
             proposal = MovementProposal(
@@ -380,7 +382,7 @@ def _build_mapped_plan(
                 warnings=warnings,
             )
             movement_plans[str(movement.id)] = {
-                **proposal.model_dump(mode="json"),
+                **proposal.model_dump(mode="json", exclude={"selected_fact_id"}),
                 "sheet": movement.sheet_name,
                 "row": movement.row_number,
                 "side": movement.side,
@@ -391,7 +393,6 @@ def _build_mapped_plan(
                 "fingerprint": movement.fingerprint.hex(),
             }
             assignments.append((movement.id, account_id, movement.fingerprint))
-            proposed += group.proposal == "insert"
         if group.proposal != "pending":
             continue
         facts: dict[str, JsonValue] = {}
@@ -423,13 +424,7 @@ def _build_mapped_plan(
                 for comment, ids in group.exact_candidate_ids_by_comment.items()
             },
         }
-    summary.proposed_insert_count = proposed
-    summary.pending_count = len(assignments) - proposed
-    summary.required_actions = ["confirm_source"]
-    if summary.pending_count:
-        summary.required_actions.append("resolve_matches")
     return {
-        "summary": summary.model_dump(mode="json"),
         "mappings": {
             str(item.mapping_id): str(chosen[item.mapping_id]) for item in mappings
         },
@@ -439,7 +434,9 @@ def _build_mapped_plan(
     }, assignments
 
 
-def _require_mapping_stage(view: AttemptView, expected_version: int) -> PreviewSummary:
+def _require_editable_preview(
+    view: AttemptView, expected_version: int
+) -> PreviewSummary:
     if view.expired or view.record.status != "preview" or view.summary is None:
         raise PreviewConflict("preview_unavailable")
     if view.record.preview_version != expected_version:
@@ -458,12 +455,17 @@ async def change_mappings(
     async with _preview_timer(deadline) as timer:
         async with _preview_transaction(session, deadline, snapshot=True):
             view = await read_attempt(session, user_id, attempt_id)
-            summary = _require_mapping_stage(view, request.expected_preview_version)
+            summary = _require_editable_preview(view, request.expected_preview_version)
             if view.initial_budget_ms is not None:
                 deadline = started_at + view.initial_budget_ms / 1000
                 remaining_preview_time(deadline)
                 timer.reschedule(deadline)
                 await limit_preview_database_wait(session, deadline)
+            previous = (
+                await read_preview_plan(session, user_id, attempt_id)
+                if summary.pending_count is not None
+                else {}
+            )
             mappings = await list_mappings(session, user_id, attempt_id)
             chosen = _selections(request, mappings)
             try:
@@ -496,9 +498,9 @@ async def change_mappings(
             except MatchingUnavailable:
                 raise PreviewConflict("preview_unavailable") from None
             rules = await load_matching_rules(session, user_id=user_id)
-        plan, prepared = _build_mapped_plan(
-            summary, matches, rules, mappings, chosen, deadline
-        )
+        plan, prepared = _build_mapped_plan(matches, rules, mappings, chosen, deadline)
+        retain_match_decisions(previous, plan, rules, deadline)
+        summarize_match_decisions(plan, summary)
 
         async with _preview_transaction(session, deadline):
             await lock_financial_owner(session, user_id)
@@ -520,7 +522,7 @@ async def change_mappings(
             view = await lock_attempt(
                 session, user_id, attempt_id, account_ids=sorted(available)
             )
-            _require_mapping_stage(view, request.expected_preview_version)
+            _require_editable_preview(view, request.expected_preview_version)
             version = _publish(view, plan, deadline)
             if version != request.expected_preview_version:
                 await persist_mapping_choices(
@@ -544,3 +546,39 @@ async def change_mappings(
                 summary=summary,
             )
         return response
+
+
+async def change_match_decisions(
+    session: AsyncSession,
+    user_id: UUID,
+    attempt_id: UUID,
+    request: MatchDecisionsRequest,
+) -> Preview:
+    deadline = monotonic() + PREVIEW_TIMEOUT_SECONDS
+    async with _preview_timer(deadline), _preview_transaction(session, deadline):
+        view = await lock_attempt(session, user_id, attempt_id)
+        summary = _require_editable_preview(view, request.expected_preview_version)
+        if summary.pending_count is None:
+            raise PreviewConflict("preview_unavailable")
+        plan = await read_preview_plan(session, user_id, attempt_id)
+        rules = (
+            await load_matching_rules(session, user_id=user_id)
+            if any(choice.decision == "insert" for choice in request.decisions)
+            else ()
+        )
+        links = apply_match_decisions(plan, request.decisions, rules, deadline)
+        if links:
+            accounts = {key.account_id for key, _ in links.values()}
+            await limit_preview_database_wait(session, deadline)
+            if (
+                await active_rub_account_ids(
+                    session, user_id=user_id, account_ids=accounts
+                )
+                != accounts
+                or await read_active_match_facts(session, user_id, sorted(links))
+                != links
+            ):
+                raise PreviewConflict("stale_preview")
+        summarize_match_decisions(plan, summary)
+        _publish(view, plan, deadline)
+        return build_response(replace(view, summary=summary.model_dump(mode="json")))

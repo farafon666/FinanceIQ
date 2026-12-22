@@ -21,14 +21,20 @@ from financeiq.api.errors import (
 from financeiq.api.json_body import json_request_body, read_json_model
 from financeiq.api.origin import SameOriginRoute
 from financeiq.db.session import transaction
-from financeiq.modules.auth.dependencies import CurrentSession, CurrentWriteSession
+from financeiq.modules.auth.dependencies import (
+    CSRF_HEADER,
+    CurrentSession,
+    CurrentWriteSession,
+)
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
 from financeiq.modules.imports.preview import (
     InvalidPreviewMappings,
     build_response,
     change_mappings,
+    change_match_decisions,
     prepare_workbook,
 )
+from financeiq.modules.imports.preview_decisions import InvalidMatchDecision
 from financeiq.modules.imports.preview_pages import (
     preview_candidates,
     preview_mappings,
@@ -45,6 +51,8 @@ from financeiq.modules.imports.preview_schemas import (
     MappingItem,
     MappingRequest,
     MatchCandidate,
+    MatchDecisionIssue,
+    MatchDecisionsRequest,
     MatchObservation,
     Preview,
     PreviewPage,
@@ -107,6 +115,14 @@ class MappingErrorResponse(BaseModel):
     error: MappingErrorBody
 
 
+class MatchDecisionsErrorBody(ErrorBody):
+    issues: list[MatchDecisionIssue]
+
+
+class MatchDecisionsErrorResponse(BaseModel):
+    error: MatchDecisionsErrorBody
+
+
 def _failure(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status,
@@ -137,6 +153,17 @@ class _ImportsRoute(SameOriginRoute):
                             code="invalid_account_mappings",
                             message="Проверьте сопоставления счетов.",
                             issues=error.issues,
+                        )
+                    ).model_dump(mode="json"),
+                )
+            except InvalidMatchDecision as error:
+                return JSONResponse(
+                    status_code=422,
+                    content=MatchDecisionsErrorResponse(
+                        error=MatchDecisionsErrorBody(
+                            code="invalid_match_decisions",
+                            message="Проверьте решения по совпадениям.",
+                            issues=[error.issue],
                         )
                     ).model_dump(mode="json"),
                 )
@@ -177,6 +204,16 @@ async def _until_disconnect[Result](
         for task in (preparing, disconnected):
             task.cancel()
         await asyncio.gather(preparing, disconnected, return_exceptions=True)
+
+
+async def _read_preview_change[Model: BaseModel](
+    request: Request, model: type[Model]
+) -> Model:
+    try:
+        async with asyncio.timeout(60):
+            return await read_json_model(request, model, max_bytes=4 * 1024**2)
+    except TimeoutError:
+        raise UploadError(UploadFailure.TIMEOUT) from None
 
 
 @router.post(
@@ -256,15 +293,45 @@ async def put_import_mappings(
 ) -> Preview:
     admission: ImportAdmission = request.app.state.import_admission
     with admission.reserve(owner.user_id):
-        try:
-            async with asyncio.timeout(60):
-                payload = await read_json_model(
-                    request, MappingRequest, max_bytes=4 * 1024**2
-                )
-        except TimeoutError:
-            raise UploadError(UploadFailure.TIMEOUT) from None
+        payload = await _read_preview_change(request, MappingRequest)
         return await _until_disconnect(
             request, change_mappings(session, owner.user_id, attempt_id, payload)
+        )
+
+
+@router.patch(
+    _PREVIEW + "/decisions",
+    openapi_extra=json_request_body(MatchDecisionsRequest)
+    | {
+        "parameters": [
+            {
+                "name": name,
+                "in": "header",
+                "required": True,
+                "schema": {"type": "string"},
+            }
+            for name in ("Origin", CSRF_HEADER)
+        ]
+    },
+    responses={
+        422: {"model": MatchDecisionsErrorResponse | ValidationErrorResponse},
+        **{
+            status: {"model": ErrorResponse}
+            for status in (400, 401, 403, 404, 408, 409, 413, 415, 429, 503)
+        },
+    },
+)
+async def patch_import_decisions(
+    attempt_id: UUID,
+    request: Request,
+    owner: CurrentWriteSession,
+    session: DatabaseSession,
+) -> Preview:
+    admission: ImportAdmission = request.app.state.import_admission
+    with admission.reserve(owner.user_id):
+        payload = await _read_preview_change(request, MatchDecisionsRequest)
+        return await _until_disconnect(
+            request, change_match_decisions(session, owner.user_id, attempt_id, payload)
         )
 
 
