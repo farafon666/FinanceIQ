@@ -26,6 +26,8 @@ from financeiq.modules.auth.dependencies import (
     CurrentSession,
     CurrentWriteSession,
 )
+from financeiq.modules.imports.confirm import confirm_import
+from financeiq.modules.imports.financial_decisions import InvalidFinancialDecision
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
 from financeiq.modules.imports.preview import (
     InvalidPreviewMappings,
@@ -47,6 +49,7 @@ from financeiq.modules.imports.preview_repository import (
     read_attempt,
 )
 from financeiq.modules.imports.preview_schemas import (
+    ConfirmImportRequest,
     Diagnostic,
     MappingItem,
     MappingRequest,
@@ -156,13 +159,18 @@ class _ImportsRoute(SameOriginRoute):
                         )
                     ).model_dump(mode="json"),
                 )
-            except InvalidMatchDecision as error:
+            except (InvalidMatchDecision, InvalidFinancialDecision) as error:
+                is_match = isinstance(error, InvalidMatchDecision)
                 return JSONResponse(
                     status_code=422,
                     content=MatchDecisionsErrorResponse(
                         error=MatchDecisionsErrorBody(
-                            code="invalid_match_decisions",
-                            message="Проверьте решения по совпадениям.",
+                            code="invalid_match_decisions"
+                            if is_match
+                            else "invalid_financial_decisions",
+                            message="Проверьте решения по совпадениям."
+                            if is_match
+                            else "Проверьте финансовые решения.",
                             issues=[error.issue],
                         )
                     ).model_dump(mode="json"),
@@ -272,6 +280,42 @@ async def get_import_preview(
 ) -> Preview:
     async with transaction(session, read_only_snapshot=True):
         return build_response(await read_attempt(session, owner.user_id, attempt_id))
+
+
+@router.post(
+    "/attempts/{attempt_id}/confirm",
+    openapi_extra=json_request_body(ConfirmImportRequest)
+    | {
+        "parameters": [
+            {
+                "name": name,
+                "in": "header",
+                "required": True,
+                "schema": {"type": "string"},
+            }
+            for name in ("Origin", CSRF_HEADER)
+        ]
+    },
+    responses={
+        422: {"model": ValidationErrorResponse},
+        **{
+            status: {"model": ErrorResponse}
+            for status in (400, 401, 403, 404, 408, 409, 413, 415, 429, 503)
+        },
+    },
+)
+async def post_import_confirmation(
+    attempt_id: UUID,
+    request: Request,
+    owner: CurrentWriteSession,
+    session: DatabaseSession,
+) -> Preview:
+    admission: ImportAdmission = request.app.state.import_admission
+    with admission.reserve(owner.user_id):
+        payload = await _read_preview_change(request, ConfirmImportRequest)
+        return await _until_disconnect(
+            request, confirm_import(session, owner.user_id, attempt_id, payload)
+        )
 
 
 @router.put(

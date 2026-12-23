@@ -8,7 +8,17 @@ from typing import cast
 from uuid import UUID, uuid4
 
 from pydantic import JsonValue
-from sqlalchemy import String, and_, case, func, literal, select, text, tuple_, update
+from sqlalchemy import (
+    String,
+    and_,
+    case,
+    func,
+    literal,
+    select,
+    text,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONPATH
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -219,6 +229,51 @@ async def read_preview_plan(
     if plan is None:
         raise PreviewConflict("preview_unavailable")
     return cast(dict[str, JsonValue], plan)
+
+
+async def prepare_confirm_movements(
+    session: AsyncSession,
+    user_id: UUID,
+    attempt_id: UUID,
+    results: Sequence[tuple[UUID, UUID, str]],
+) -> None:
+    await session.execute(
+        text("""
+            UPDATE import_movements AS movement
+            SET decision = choice.decision, result_transaction_id = choice.transaction_id
+            FROM unnest(CAST(:ids AS uuid[]), CAST(:facts AS uuid[]), CAST(:decisions AS text[]))
+                AS choice(id, transaction_id, decision)
+            WHERE movement.user_id = :owner AND movement.attempt_id = :attempt
+              AND movement.id = choice.id
+        """),
+        {
+            "owner": user_id,
+            "attempt": attempt_id,
+            "ids": [identity for identity, _, _ in results],
+            "facts": [fact for _, fact, _ in results],
+            "decisions": [decision for _, _, decision in results],
+        },
+    )
+
+
+async def accept_attempt(
+    session: AsyncSession, user_id: UUID, attempt_id: UUID, action_id: UUID
+) -> AttemptView:
+    await session.execute(
+        update(ImportRow)
+        .where(
+            ImportRow.user_id == user_id,
+            ImportRow.attempt_id == attempt_id,
+            ImportRow.raw_payload.is_not(None),
+        )
+        .values(raw_payload=None)
+    )
+    await session.execute(
+        update(ImportAttempt)
+        .where(ImportAttempt.user_id == user_id, ImportAttempt.id == attempt_id)
+        .values(status="accepted", accepted_action_id=action_id, preview_plan=None)
+    )
+    return await read_attempt(session, user_id, attempt_id)
 
 
 async def read_staged_source(
@@ -490,9 +545,13 @@ async def list_rows(
     if not rows:
         return []
     proposed = attempt.preview_plan["movements"][func.cast(movement.id, String)]
+    effect = attempt.preview_plan["financial_effects"][func.cast(movement.id, String)]
+    decision = attempt.preview_plan["financial_decisions"][
+        func.cast(movement.id, String)
+    ]
     movements = (
         await session.execute(
-            select(movement, proposed)
+            select(movement, proposed, effect, decision)
             .join(attempt, and_(attempt.user_id == user_id, attempt.id == attempt_id))
             .where(
                 movement.user_id == user_id,
@@ -503,7 +562,13 @@ async def list_rows(
         )
     ).tuples()
     by_row: dict[UUID, list[PreviewMovement]] = {item.id: [] for item in rows}
-    for item, proposal in movements:
+    for item, proposal, financial_effect, financial_decision in movements:
+        if isinstance(proposal, dict):
+            proposal = {
+                **proposal,
+                "financial_effect": financial_effect,
+                "financial_decision": financial_decision,
+            }
         assert item.occurred_on is not None and item.amount is not None
         by_row[item.row_id].append(
             PreviewMovement(

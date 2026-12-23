@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from financeiq.modules.categories.domain import CategoryKind
@@ -41,6 +42,29 @@ def refund_category_direction(amount: Decimal) -> CategoryKind:
     return "expense" if amount > 0 else "income"
 
 
+def valid_transfer_pair(
+    first_account: UUID,
+    first_amount: Decimal,
+    second_account: UUID,
+    second_amount: Decimal,
+) -> bool:
+    return first_account != second_account and first_amount == -second_amount
+
+
+def valid_refund_original(
+    amount: Decimal,
+    occurred_on: date,
+    original_amount: Decimal,
+    original_day: date,
+    original_kind: str,
+) -> bool:
+    return (
+        original_kind in ("income", "expense")
+        and (amount > 0) != (original_amount > 0)
+        and occurred_on >= original_day
+    )
+
+
 def validate_imported_facts(
     facts: Sequence[NewImportedFact], *, now: datetime
 ) -> tuple[NewImportedFact, ...]:
@@ -66,5 +90,9 @@ def validate_imported_facts(
             raise InvalidImportedFact("Invalid initial kind for an imported fact.")
         if not matches_kind_sign(fact.kind, amount):
             raise InvalidImportedFact("The amount does not match the confirmed kind.")
+        if fact.final_kind is not None and fact.kind != "unclassified":
+            raise InvalidImportedFact(
+                "A financial relationship requires its own import classification."
+            )
         validated.append(replace(fact, amount=amount))
     return tuple(validated)

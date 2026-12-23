@@ -162,6 +162,7 @@ async def insert_financial_action(
     schema_version: int,
     plan_digest: bytes,
     evidence: ActionEvidence,
+    action_id: UUID | None = None,
     reason_code: str | None = None,
     reason: str | None = None,
 ) -> UUID:
@@ -169,6 +170,7 @@ async def insert_financial_action(
     statement = (
         insert(FinancialAction)
         .values(
+            id=action_id or uuid4(),
             user_id=user_id,
             request_id=request_id,
             action_type=plan.action_type,

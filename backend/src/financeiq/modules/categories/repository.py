@@ -32,6 +32,21 @@ class CategoryRepository:
         )
         return list(await self._session.scalars(statement))
 
+    async def active_category_directions(
+        self, category_ids: set[UUID]
+    ) -> dict[UUID, str]:
+        if not category_ids:
+            return {}
+        statement = select(Category.id, Category.kind).where(
+            Category.user_id == self._user_id,
+            Category.id.in_(category_ids),
+            Category.archived_at.is_(None),
+        )
+        return {
+            identity: kind
+            for identity, kind in (await self._session.execute(statement)).tuples()
+        }
+
     def _category_scope(self, category_id: UUID) -> ColumnElement[bool]:
         return (Category.user_id == self._user_id) & (Category.id == category_id)
 

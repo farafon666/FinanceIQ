@@ -15,7 +15,7 @@ from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from financeiq.db.locks import lock_financial_owner
+from financeiq.db.locks import lock_financial_owner, lock_financial_rows
 from financeiq.db.session import session_scope, transaction
 from financeiq.modules.accounts.queries import active_rub_account_ids
 from financeiq.modules.categories.domain import MatchingRule
@@ -23,6 +23,15 @@ from financeiq.modules.categories.rule_service import load_matching_rules
 from financeiq.modules.imports.deadline import (
     limit_preview_database_wait,
     remaining_preview_time,
+)
+from financeiq.modules.imports.financial_decisions import (
+    FinancialReview,
+    InvalidFinancialDecision,
+    change_financial_decisions,
+    publish_financial_review,
+    review_financial_decisions,
+    same_financial_review,
+    saved_financial_decisions,
 )
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
 from financeiq.modules.imports.mappings import (
@@ -38,6 +47,7 @@ from financeiq.modules.imports.matching_repository import read_active_match_fact
 from financeiq.modules.imports.preview_decisions import (
     InvalidMatchDecision,
     apply_match_decisions,
+    refresh_insert_categories,
     retain_match_decisions,
     saved_match_choices,
     suggest_insert_category,
@@ -118,6 +128,9 @@ class VerifiedImportPlan:
     preview_version: int
     preview_digest: bytes
     movements: tuple[VerifiedImportMovement, ...]
+    source_row_count: int
+    reviewed_preview: dict[str, JsonValue]
+    finances: FinancialReview
 
 
 @asynccontextmanager
@@ -219,6 +232,14 @@ def _digest(view: AttemptView, version: int, content_hash: str) -> bytes:
 
 
 def _content_hash(plan: dict[str, JsonValue]) -> str:
+    if effects := cast(dict[str, JsonValue], plan.get("financial_effects")):
+        movements = cast(dict[str, dict[str, JsonValue]], plan["movements"])
+        plan = plan | {
+            "movements": {
+                key: (movement | {"category": None}) if key in effects else movement
+                for key, movement in movements.items()
+            }
+        }
     return sha256(canonical_financial_json(plan)).hexdigest()
 
 
@@ -425,7 +446,14 @@ def _build_mapped_plan(
                 warnings=warnings,
             )
             movement_plans[str(movement.id)] = {
-                **proposal.model_dump(mode="json", exclude={"selected_fact_id"}),
+                **proposal.model_dump(
+                    mode="json",
+                    exclude={
+                        "selected_fact_id",
+                        "financial_effect",
+                        "financial_decision",
+                    },
+                ),
                 "sheet": movement.sheet_name,
                 "row": movement.row_number,
                 "side": movement.side,
@@ -435,6 +463,10 @@ def _build_mapped_plan(
                 "amount": format_money(group.key.amount),
                 "fingerprint": movement.fingerprint.hex(),
             }
+            if movement.side == "outgoing" and group.key.amount != -other.amount:
+                cast(dict[str, JsonValue], movement_plans[str(movement.id)])[
+                    "mixed_transfer_debit"
+                ] = True
             assignments.append((movement.id, account_id, movement.fingerprint))
         if group.proposal != "pending":
             continue
@@ -582,6 +614,20 @@ async def change_mappings(
                 session, user_id, attempt_id, account_ids=sorted(available)
             )
             _require_editable_preview(view, request.expected_preview_version)
+            saved = saved_financial_decisions(previous)
+            if saved:
+                try:
+                    reviewed = await review_financial_decisions(
+                        session, user_id, plan, saved, rules, deadline
+                    )
+                except InvalidFinancialDecision:
+                    reviewed = None
+                publish_financial_review(plan, saved, reviewed)
+                if not same_financial_review(previous, plan) or previous.get(
+                    "financial_review_required"
+                ):
+                    publish_financial_review(plan, saved, None)
+                summarize_match_decisions(plan, summary)
             version = _publish(view, plan, deadline)
             if (
                 version != request.expected_preview_version
@@ -623,12 +669,20 @@ async def change_match_decisions(
         if summary.pending_count is None:
             raise PreviewConflict("preview_unavailable")
         plan = await read_preview_plan(session, user_id, attempt_id)
+        previous = plan.copy()
+        matches = request.decisions
+        financial = request.financial_decisions
+        choices = change_financial_decisions(plan, financial)
         rules = (
             await load_matching_rules(session, user_id=user_id)
-            if any(choice.decision == "insert" for choice in request.decisions)
+            if choices
+            or financial
+            or any(choice.decision == "insert" for choice in matches)
             else ()
         )
-        links = apply_match_decisions(plan, request.decisions, rules, deadline)
+        links = apply_match_decisions(plan, matches, rules, deadline)
+        if financial:
+            refresh_insert_categories(plan, rules, deadline)
         if links:
             accounts = {key.account_id for key, _ in links.values()}
             await limit_preview_database_wait(session, deadline)
@@ -641,6 +695,24 @@ async def change_match_decisions(
                 != links
             ):
                 raise PreviewConflict("stale_preview")
+        try:
+            reviewed = await review_financial_decisions(
+                session, user_id, plan, choices, rules, deadline
+            )
+        except InvalidFinancialDecision:
+            if financial:
+                raise
+            reviewed = None
+        publish_financial_review(plan, choices, reviewed)
+        if (
+            choices
+            and not financial
+            and (
+                not same_financial_review(previous, plan)
+                or previous.get("financial_review_required")
+            )
+        ):
+            publish_financial_review(plan, choices, None)
         summarize_match_decisions(plan, summary)
         _publish(view, plan, deadline)
         return build_response(replace(view, summary=summary.model_dump(mode="json")))
@@ -659,17 +731,25 @@ async def verify_confirm_preview(
     """Verify a new Confirm in the caller's READ COMMITTED write transaction."""
     async with _preview_timer(deadline), _preview_database_budget(session, deadline):
         await lock_financial_owner(session, user_id)
-        await read_attempt(session, user_id, attempt_id)
+        before = await read_attempt(session, user_id, attempt_id)
+        _require_editable_preview(before, expected_preview_version)
+        previous = await read_preview_plan(session, user_id, attempt_id)
         mappings = await list_mappings(session, user_id, attempt_id)
         chosen = {
             item.mapping_id: item.account_id
             for item in mappings
             if item.account_id is not None
         }
+        dependencies = cast(
+            dict[str, dict[str, JsonValue]], previous.get("financial_dependencies", {})
+        )
+        accounts = set(chosen.values()) | {
+            UUID(cast(str, item["account_id"])) for item in dependencies.values()
+        }
         try:
             await limit_preview_database_wait(session, deadline)
             view = await lock_attempt(
-                session, user_id, attempt_id, account_ids=sorted(set(chosen.values()))
+                session, user_id, attempt_id, account_ids=sorted(accounts)
             )
         except PreviewNotFound:
             raise
@@ -677,12 +757,15 @@ async def verify_confirm_preview(
             raise PreviewConflict("stale_preview") from None
 
         summary = _require_editable_preview(view, expected_preview_version)
-        if confirm_source is not True or summary.pending_count is None:
+        if (
+            confirm_source is not True
+            or summary.pending_count is None
+            or previous.get("financial_review_required")
+        ):
             raise PreviewConflict("preview_unavailable")
         stored_digest = view.record.preview_digest
         if stored_digest is None or stored_digest.hex() != preview_digest:
             raise PreviewConflict("stale_preview")
-        previous = await read_preview_plan(session, user_id, attempt_id)
         if (
             len(chosen) != len(mappings)
             or not isinstance(previous.get("source_digest"), str)
@@ -707,8 +790,20 @@ async def verify_confirm_preview(
             raise PreviewConflict("stale_preview")
 
         try:
-            apply_match_decisions(plan, saved_match_choices(previous), rules, deadline)
-        except InvalidMatchDecision, PreviewNotFound, ValidationError:
+            links = apply_match_decisions(
+                plan, saved_match_choices(previous), rules, deadline
+            )
+            decisions = saved_financial_decisions(previous)
+            review = await review_financial_decisions(
+                session, user_id, plan, decisions, rules, deadline
+            )
+            publish_financial_review(plan, decisions, review)
+        except (
+            InvalidMatchDecision,
+            InvalidFinancialDecision,
+            PreviewNotFound,
+            ValidationError,
+        ):
             raise PreviewConflict("stale_preview") from None
         summarize_match_decisions(plan, summary)
         if (
@@ -741,6 +836,28 @@ async def verify_confirm_preview(
                     )
                 )
 
+        category_ids = {item.category.category_id for item in verified if item.category}
+        category_ids.update(
+            effect.category_id
+            for effect in review.effects.values()
+            if effect.category_id and effect.category_origin != "inherited"
+        )
+        rule_ids = {item.category.rule_id for item in verified if item.category}
+        rule_ids.update(
+            effect.categorization_rule_id
+            for effect in review.effects.values()
+            if effect.categorization_rule_id
+        )
+        try:
+            await lock_financial_rows(
+                session,
+                user_id,
+                category_ids=category_ids,
+                rule_ids=rule_ids,
+                transaction_ids=set(links) | review.existing.keys(),
+            )
+        except LookupError:
+            raise PreviewConflict("stale_preview") from None
         await limit_preview_database_wait(session, deadline)
         latest = await read_attempt(session, user_id, attempt_id)
         _require_editable_preview(latest, expected_preview_version)
@@ -750,4 +867,7 @@ async def verify_confirm_preview(
             preview_version=expected_preview_version,
             preview_digest=stored_digest,
             movements=tuple(verified),
+            source_row_count=summary.source_row_count,
+            reviewed_preview=previous,
+            finances=review,
         )

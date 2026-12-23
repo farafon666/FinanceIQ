@@ -4,7 +4,14 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_validator,
+)
 
 from financeiq.api.scalars import MoneyAmount
 from financeiq.modules.imports.limits import WORKBOOK_MAX_MOVEMENTS
@@ -54,13 +61,108 @@ type MatchChoice = Annotated[
 ]
 
 
+class MovementReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    movement_id: UUID
+
+
+class FactReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fact_id: UUID
+    expected_revision: Annotated[int, Field(strict=True, gt=0)]
+
+
+type FinancialReference = MovementReference | FactReference
+
+
+def _explicit_consent(value: object) -> Literal[True]:
+    if value is not True:
+        raise ValueError("An explicit acknowledgement is required.")
+    return True
+
+
+type ExplicitConsent = Annotated[Literal[True], BeforeValidator(_explicit_consent)]
+
+
+class BasicClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["income", "expense", "unclassified"]
+    category_id: UUID | None = None
+
+
+class TransferClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["transfer"]
+    counterpart: FinancialReference | None = None
+    own_accounts: ExplicitConsent
+    clear_categories: Annotated[bool, Field(strict=True)] = False
+
+
+class LinkedRefundClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["link"]
+    original: FinancialReference
+    clear_category: Annotated[bool, Field(strict=True)] = False
+
+
+class UnlinkedRefundClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["confirm_unlinked"]
+    category_id: UUID | None = None
+    unlinked_refund: ExplicitConsent
+    unverified_limit: ExplicitConsent
+
+
+class RefundSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["refund"]
+    refund: Annotated[
+        LinkedRefundClassification | UnlinkedRefundClassification,
+        Field(discriminator="operation"),
+    ]
+
+
+class FinancialDecision(_MovementChoice):
+    selection: (
+        Annotated[
+            BasicClassification | TransferClassification | RefundSelection,
+            Field(discriminator="kind"),
+        ]
+        | None
+    )
+
+
 class MatchDecisionsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_preview_version: Annotated[int, Field(strict=True, gt=0)]
     decisions: Annotated[
         list[MatchChoice], Field(min_length=1, max_length=WORKBOOK_MAX_MOVEMENTS)
-    ]
+    ] = Field(default_factory=list)
+    financial_decisions: Annotated[
+        list[FinancialDecision], Field(min_length=1, max_length=WORKBOOK_MAX_MOVEMENTS)
+    ] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def requires_decisions(self) -> MatchDecisionsRequest:
+        if not (self.decisions or self.financial_decisions):
+            raise ValueError("An import decision is required.")
+        return self
+
+
+class ConfirmImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_preview_version: Annotated[int, Field(strict=True, gt=0)]
+    preview_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    confirm_source: Annotated[bool, Field(strict=True)]
 
 
 class Diagnostic(BaseModel):
@@ -134,6 +236,16 @@ class CategoryProposal(BaseModel):
     origin: Literal["rule"] = "rule"
 
 
+class FinancialEffect(BaseModel):
+    kind: TransactionKind
+    category_id: UUID | None = None
+    category_origin: Literal["none", "manual", "rule", "inherited"] = "none"
+    categorization_rule_id: UUID | None = None
+    counterpart: FinancialReference | None = None
+    refund_original: FinancialReference | None = None
+    refund_warning: Literal["unverified_limit"] | None = None
+
+
 class MovementProposal(BaseModel):
     decision: Literal["insert", "pending", "link"]
     selected_fact_id: UUID | None = None
@@ -144,6 +256,8 @@ class MovementProposal(BaseModel):
     available_kinds: list[TransactionKind]
     transfer_actions: list[Literal["confirm_pair", "confirm_single"]]
     warnings: list[Diagnostic] = Field(default_factory=list)
+    financial_effect: FinancialEffect | None = None
+    financial_decision: FinancialDecision | None = None
 
 
 class PreviewMovement(BaseModel):

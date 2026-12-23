@@ -14,6 +14,8 @@ from sqlalchemy.orm import aliased
 from financeiq.db.financial_actions import FinancialActionTransaction
 from financeiq.modules.transactions.contracts import (
     BasicTransactionKind,
+    ImportedTransfer,
+    InvalidImportedFact,
     NewImportedFact,
 )
 from financeiq.modules.transactions.models import Transaction, TransferLink
@@ -83,12 +85,19 @@ class TransactionRepository:
                 occurred_on=fact.occurred_on,
                 amount=fact.amount,
                 description=fact.description,
-                kind=fact.kind,
+                kind=fact.final_kind or fact.kind,
+                category_id=fact.category_id,
+                category_origin=fact.category_origin,
+                categorization_rule_id=fact.categorization_rule_id,
+                refund_of_transaction_id=fact.refund_of_transaction_id,
+                refund_action_id=action_id if fact.final_kind == "refund" else None,
                 last_action_id=action_id,
             )
             for fact in facts
         ]
-        self._session.add_all(records)
+        self._session.add_all(record for record in records if record.kind != "refund")
+        await self._session.flush()
+        self._session.add_all(record for record in records if record.kind == "refund")
         await self._session.flush()
         self._session.add_all(
             FinancialActionTransaction(
@@ -115,6 +124,23 @@ class TransactionRepository:
             .execution_options(populate_existing=True)
         )
         return (await self._session.scalars(statement)).one_or_none()
+
+    async def get_active_facts(
+        self, transaction_ids: set[UUID]
+    ) -> Sequence[Transaction]:
+        if not transaction_ids:
+            return ()
+        return (
+            await self._session.scalars(
+                select(Transaction)
+                .where(
+                    Transaction.user_id == self._user_id,
+                    Transaction.id.in_(transaction_ids),
+                    Transaction.cancelled_by_id.is_(None),
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).all()
 
     async def get_action_state(
         self, action_id: UUID, transaction_id: UUID
@@ -162,6 +188,51 @@ class TransactionRepository:
             Transaction.cancelled_by_id.is_(None),
         )
         return bool(await self._session.scalar(select(refunds.exists())))
+
+    async def active_refund_totals(
+        self, original_ids: set[UUID]
+    ) -> dict[UUID, Decimal]:
+        if not original_ids:
+            return {}
+        statement = (
+            select(
+                Transaction.refund_of_transaction_id,
+                func.sum(func.abs(Transaction.amount)),
+            )
+            .where(
+                Transaction.user_id == self._user_id,
+                Transaction.refund_of_transaction_id.in_(original_ids),
+                Transaction.cancelled_by_id.is_(None),
+            )
+            .group_by(Transaction.refund_of_transaction_id)
+        )
+        return {
+            original_id: amount
+            for original_id, amount in (await self._session.execute(statement)).tuples()
+            if original_id is not None
+        }
+
+    async def last_refund_originals(self, refund_ids: set[UUID]) -> dict[UUID, UUID]:
+        if not refund_ids:
+            return {}
+        after = FinancialActionTransaction.after_state
+        original_id = after["refund_of_transaction_id"].as_string()
+        identity = FinancialActionTransaction.transaction_id
+        statement = (
+            select(identity, original_id)
+            .where(
+                FinancialActionTransaction.user_id == self._user_id,
+                identity.in_(refund_ids),
+                original_id.is_not(None),
+            )
+            .distinct(identity)
+            .order_by(identity, cast(after["revision"].as_string(), BigInteger).desc())
+        )
+        return {
+            fact_id: UUID(original)
+            for fact_id, original in (await self._session.execute(statement)).tuples()
+            if original is not None
+        }
 
     async def total_other_active_refunds(
         self, original_id: UUID, *, refund_id: UUID
@@ -284,6 +355,40 @@ class TransactionRepository:
                 fact, before, action_id=action_id
             )
         return states
+
+    async def write_import_relationships(
+        self,
+        *,
+        action_id: UUID,
+        changes: dict[UUID, TransactionState],
+        links: Sequence[ImportedTransfer],
+    ) -> None:
+        records = {fact.id: fact for fact in await self.get_active_facts(set(changes))}
+        if records.keys() != changes.keys():
+            raise InvalidImportedFact("A selected fact is no longer active.")
+        for identity, after in changes.items():
+            fact = records[identity]
+            before = TransactionState.model_validate(fact, from_attributes=True)
+            if before.revision + 1 != after.revision:
+                raise InvalidImportedFact("A selected fact has changed.")
+            fact.kind = after.kind
+            fact.category_id = after.category_id
+            fact.category_origin = after.category_origin
+            fact.categorization_rule_id = after.categorization_rule_id
+            fact.refund_of_transaction_id = after.refund_of_transaction_id
+            fact.refund_action_id = after.refund_action_id
+            await self._record_change(fact, before, action_id=action_id)
+        self._session.add_all(
+            TransferLink(
+                id=link.id,
+                user_id=self._user_id,
+                outgoing_transaction_id=link.outgoing_transaction_id,
+                incoming_transaction_id=link.incoming_transaction_id,
+                confirmation_action_id=action_id,
+            )
+            for link in links
+        )
+        await self._session.flush()
 
     async def _record_change(
         self, fact: Transaction, before: TransactionState, *, action_id: UUID

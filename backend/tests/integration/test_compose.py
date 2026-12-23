@@ -204,7 +204,7 @@ class ComposeIntegrationTests(unittest.TestCase):
         path.write_text(value, encoding="utf-8")
         path.chmod(0o444)
 
-    def check_large_import_preview(
+    def check_large_import_confirm(
         self, client: httpx.Client, headers: dict[str, str]
     ) -> None:
         accounts = []
@@ -244,6 +244,39 @@ class ComposeIntegrationTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200, page.text)
         self.assertEqual(len(page.json()["items"][0]["movements"]), 2)
         self.assertEqual(self.sql("SELECT count(*) FROM transactions"), "0")
+        # Generate the maximum-size decision payload from the isolated fixture.
+        # Preview pagination already has focused HTTP coverage.
+        decisions = [
+            {"movement_id": identity, "decision": "insert"}
+            for identity in self.sql(
+                "SELECT id FROM import_movements ORDER BY id"
+            ).splitlines()
+        ]
+        self.assertEqual(len(decisions), 20_000)
+        saved = client.patch(
+            path + "/decisions",
+            headers=headers,
+            timeout=40,
+            json={
+                "expected_preview_version": mapped.json()["preview_version"],
+                "decisions": decisions,
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        reviewed = saved.json()
+        accepted = client.post(
+            path.removesuffix("/preview") + "/confirm",
+            headers=headers,
+            timeout=120,
+            json={
+                "expected_preview_version": reviewed["preview_version"],
+                "preview_digest": reviewed["preview_digest"],
+                "confirm_source": True,
+            },
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text[:1000])
+        self.assertEqual(accepted.json()["accepted_result"]["inserted_count"], 20_000)
+        self.assertEqual(self.sql("SELECT count(*) FROM transactions"), "20000")
 
     def test_lifecycle_readiness_persistence_and_migration_failure(self) -> None:
         self.up()
@@ -291,7 +324,7 @@ class ComposeIntegrationTests(unittest.TestCase):
                 updated.json(), registration.json() | {"timezone": "Europe/Saratov"}
             )
             self.assertEqual(client.get(auth_url + "/me").json(), updated.json())
-            self.check_large_import_preview(client, origin | {"X-CSRF-Token": csrf})
+            self.check_large_import_confirm(client, origin | {"X-CSRF-Token": csrf})
             logout = client.post(
                 auth_url + "/logout", headers=origin | {"X-CSRF-Token": csrf}
             )
@@ -306,7 +339,7 @@ class ComposeIntegrationTests(unittest.TestCase):
         current = self.compose(
             "run", "--rm", "--no-deps", "migrate", "migrate", "current"
         )
-        self.assertIn("0021 (head)", current.stdout)
+        self.assertIn("0022 (head)", current.stdout)
         self.compose("run", "--rm", "--no-deps", "migrate", "migrate", "check")
 
         for service, targets in (

@@ -85,6 +85,14 @@ async def is_category_assignable(
     return category.archived_at is None and category.kind == kind
 
 
+async def active_category_directions(
+    session: AsyncSession, *, user_id: UUID, category_ids: set[UUID]
+) -> dict[UUID, str]:
+    return await CategoryRepository(
+        session, user_id=user_id
+    ).active_category_directions(category_ids)
+
+
 def _validated_name(value: str) -> tuple[str, str]:
     try:
         return normalize_category_name(value)

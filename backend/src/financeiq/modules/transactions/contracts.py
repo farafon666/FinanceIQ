@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from financeiq.shared.financial_evidence import TransactionKind
+from financeiq.shared.financial_evidence import TransactionKind, TransactionState
 
 BasicTransactionKind = Literal["income", "expense", "unclassified"]
 type InitialImportKind = BasicTransactionKind
@@ -92,6 +92,30 @@ class NewImportedFact:
     amount: Decimal
     description: str
     kind: InitialImportKind
+    category_id: UUID | None = None
+    category_origin: Literal["none", "manual", "rule"] = "none"
+    categorization_rule_id: UUID | None = None
+    final_kind: Literal["transfer", "refund"] | None = None
+    refund_of_transaction_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class ImportFactDetails:
+    id: UUID
+    account_id: UUID
+    occurred_on: date
+    amount: Decimal
+    state: TransactionState
+    mixed_transfer_debit: bool
+    refunded_amount: Decimal
+    last_refund_original_id: UUID | None
+
+
+@dataclass(frozen=True)
+class ImportedTransfer:
+    id: UUID
+    outgoing_transaction_id: UUID | None
+    incoming_transaction_id: UUID | None
 
 
 @dataclass(frozen=True)

@@ -14,24 +14,35 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+from financeiq.db.financial_actions import insert_financial_action
 from financeiq.db.session import create_session_factory, transaction
 from financeiq.main import create_app
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
+from financeiq.modules.imports import confirm as confirmation_service
 from financeiq.modules.imports import preview, staging
 from financeiq.modules.imports import router as import_router
 from financeiq.modules.imports.models import ImportAttempt
 from financeiq.modules.imports.preview_repository import (
+    AttemptView,
     PreviewConflict,
     PreviewNotFound,
+    accept_attempt,
     persist_mapping_choices,
 )
 from financeiq.modules.imports.preview_schemas import Preview
 from financeiq.modules.imports.upload import ReceivedWorkbook, receive_workbook
 from financeiq.modules.imports.xlsx_parser import parse_workbook
 from financeiq.modules.imports.xlsx_types import WorkbookEvent
-from tests.support.financial import book, cancel, classify
+from tests.support.financial import (
+    archive_account,
+    book,
+    cancel,
+    classify,
+    confirmation,
+)
 from tests.support.money_manager_xlsx import (
     build_workbook,
     workbook_with_repeated_purchases,
@@ -167,8 +178,542 @@ async def map_approved_workbook(
     return path, Preview.model_validate(mapped.json()), mappings
 
 
+async def test_confirm_accepts_book_and_returns_saved_result(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = clients
+    target = UUID(await account(client, "Confirm target"))
+    path, published, _ = await map_approved_workbook(client, target)
+    assert published.summary is not None
+    confirm_url = path.removesuffix("/preview") + "/confirm"
+    payload = {
+        "expected_preview_version": published.preview_version,
+        "preview_digest": published.preview_digest,
+        "confirm_source": True,
+    }
+    assert (
+        await other.post(confirm_url, json=payload, headers=headers(other))
+    ).status_code == 404
+    assert (await client.post(confirm_url, json=payload)).status_code == 403
+    response = await client.post(confirm_url, json=payload, headers=headers(client))
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "accepted"
+    assert (
+        result["accepted_result"]["inserted_count"] == published.summary.movement_count
+    )
+    assert result["accepted_result"]["linked_count"] == 0
+    assert (await client.get(path)).json() == result
+    assert (
+        await client.post(confirm_url, json=payload, headers=headers(client))
+    ).status_code == 409
+    async with financial_engine.connect() as connection:
+        assert (
+            await connection.scalar(text("SELECT count(*) FROM transactions"))
+            == published.summary.movement_count
+        )
+        assert not await connection.scalar(
+            text("SELECT count(*) FROM import_rows WHERE raw_payload IS NOT NULL")
+        )
+
+
+@pytest.mark.parametrize("link_purchase", [False, True])
+async def test_confirm_posts_reviewed_categories_transfer_and_refund(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    link_purchase: bool,
+) -> None:
+    client, _ = clients
+    main = await account(client, "Main")
+    savings = await account(client, "Savings")
+    category_response = await client.post(
+        "/api/v1/categories",
+        json={"kind": "expense", "name": "Synthetic category"},
+        headers=headers(client),
+    )
+    assert category_response.status_code == 201, category_response.text
+    category_id = category_response.json()["id"]
+    upload_response = await upload(client, "approved")
+    assert upload_response.status_code == 201
+    path = upload_response.headers["location"]
+    rows = (await client.get(f"{path}/rows")).json()["items"]
+    by_row = {(row["sheet"], row["row_number"]): row["movements"] for row in rows}
+    fee = by_row["Расходы", 5][0]
+    fee_comment = next(
+        row["source_values"]["comment"] for row in rows if row["movements"][0] == fee
+    )
+    rule = await client.post(
+        "/api/v1/categorization-rules",
+        headers=headers(client),
+        json={
+            "category_id": category_id,
+            "pattern": fee_comment,
+            "priority": 1,
+        },
+    )
+    assert rule.status_code == 201, rule.text
+    purchase = by_row["Расходы", 3][0]
+    groceries = by_row["Расходы", 4][0]
+    refund = by_row["Доходы", 4][0]
+    sides = {move["side"]: move for move in by_row["Переводы", 3]}
+    match_decisions = {}
+    if link_purchase:
+        async with financial_engine.begin() as connection:
+            owner = await connection.scalar(
+                text("SELECT user_id FROM accounts WHERE id=:id"), {"id": UUID(main)}
+            )
+            original = await book(
+                connection,
+                (purchase["amount"],),
+                owner=owner,
+                account=UUID(main),
+                occurred_on=purchase["occurred_on"],
+            )
+            outgoing = sides["outgoing"]
+            prior_transfer_side = await book(
+                connection,
+                (outgoing["amount"],),
+                owner=owner,
+                account=UUID(main),
+                occurred_on=outgoing["occurred_on"],
+            )
+        match_decisions = {
+            "decisions": [
+                {
+                    "movement_id": purchase["movement_id"],
+                    "decision": "link",
+                    "fact_id": str(original.facts[0]),
+                },
+                {
+                    "movement_id": outgoing["movement_id"],
+                    "decision": "link",
+                    "fact_id": str(prior_transfer_side.facts[0]),
+                },
+            ]
+        }
+    mappings = (await client.get(f"{path}/mappings")).json()["items"]
+    mapped = await client.put(
+        f"{path}/mappings",
+        headers=headers(client),
+        json={
+            "expected_preview_version": upload_response.json()["preview_version"],
+            "mappings": [
+                {
+                    "mapping_id": item["mapping_id"],
+                    "account_id": main
+                    if item["source_account_name"] == "Демо: основной"
+                    else savings,
+                }
+                for item in mappings
+            ],
+        },
+    )
+    assert mapped.status_code == 200, mapped.text
+    decisions = [
+        {
+            "movement_id": refund["movement_id"],
+            "selection": {
+                "kind": "refund",
+                "refund": {
+                    "operation": "link",
+                    "original": {"movement_id": purchase["movement_id"]},
+                },
+            },
+        },
+        {
+            "movement_id": groceries["movement_id"],
+            "selection": {"kind": "expense", "category_id": category_id},
+        },
+        {
+            "movement_id": sides["outgoing"]["movement_id"],
+            "selection": {
+                "kind": "transfer",
+                "own_accounts": True,
+                "counterpart": {"movement_id": sides["incoming"]["movement_id"]},
+            },
+        },
+    ]
+    invalid = await client.patch(
+        f"{path}/decisions",
+        headers=headers(client),
+        json=match_decisions
+        | {
+            "expected_preview_version": mapped.json()["preview_version"],
+            "financial_decisions": [
+                *decisions[:2],
+                {
+                    "movement_id": purchase["movement_id"],
+                    "selection": {"kind": "income"},
+                },
+            ],
+        },
+    )
+    assert invalid.status_code == 422, invalid.text
+    assert (await client.get(path)).json() == mapped.json()
+    saved = await client.patch(
+        f"{path}/decisions",
+        headers=headers(client),
+        json=match_decisions
+        | {
+            "expected_preview_version": mapped.json()["preview_version"],
+            "financial_decisions": decisions,
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    reviewed = saved.json()
+    rows = (await client.get(f"{path}/rows")).json()["items"]
+    movements = {
+        move["movement_id"]: move["proposal"]
+        for row in rows
+        for move in row["movements"]
+    }
+    assert (
+        movements[refund["movement_id"]]["financial_effect"]["category_origin"]
+        == "inherited"
+    )
+    assert (
+        movements[sides["incoming"]["movement_id"]]["financial_effect"]["kind"]
+        == "transfer"
+    )
+    accepted = await client.post(
+        path.removesuffix("/preview") + "/confirm",
+        headers=headers(client),
+        json={
+            "expected_preview_version": reviewed["preview_version"],
+            "preview_digest": reviewed["preview_digest"],
+            "confirm_source": True,
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    result = accepted.json()["accepted_result"]
+    accepted_ids = {
+        row["movement_id"]: row["transaction_id"] for row in result["movements"]
+    }
+    assert result["linked_count"] == 2 * int(link_purchase)
+    assert result["inserted_count"] == 7 - 2 * int(link_purchase)
+    assert result["refunds"] == [
+        {
+            "transaction_id": accepted_ids[refund["movement_id"]],
+            "original_transaction_id": accepted_ids[purchase["movement_id"]],
+        }
+    ]
+    assert (
+        result["transfer_links"][0]["incoming_transaction_id"]
+        == accepted_ids[sides["incoming"]["movement_id"]]
+    )
+    states = {row["transaction_id"]: row["state"] for row in result["classifications"]}
+    assert states[accepted_ids[groceries["movement_id"]]]["category_id"] == category_id
+    assert states[accepted_ids[groceries["movement_id"]]]["category_origin"] == "manual"
+    assert (
+        states[accepted_ids[fee["movement_id"]]]["categorization_rule_id"]
+        == rule.json()["id"]
+    )
+    assert states[accepted_ids[fee["movement_id"]]]["category_origin"] == "rule"
+    assert states[accepted_ids[sides["outgoing"]["movement_id"]]][
+        "revision"
+    ] == 1 + int(link_purchase)
+
+
+async def test_failed_confirm_commit_rolls_back_book(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Rollback"))
+    path, published, _ = await map_approved_workbook(client, target)
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        fixture = await book(connection, owner=owner, account=target, accept=False)
+        history = await confirmation(
+            connection, fixture, start="2026-09-01", end="2026-12-01"
+        )
+    rows = (await client.get(path + "/rows")).json()["items"]
+    movement = next(row["movements"][0] for row in rows if row["sheet"] == "Расходы")
+    saved = await client.patch(
+        path + "/decisions",
+        headers=headers(client),
+        json={
+            "expected_preview_version": published.preview_version,
+            "financial_decisions": [
+                {
+                    "movement_id": movement["movement_id"],
+                    "selection": {"kind": "transfer", "own_accounts": True},
+                }
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    before = saved.json()
+
+    async def inconsistent_audit(*args: object, **kwargs: object) -> UUID:
+        from typing import Any, cast
+
+        from financeiq.shared.financial_evidence import ActionEvidence
+
+        evidence = cast(ActionEvidence, kwargs["evidence"])
+        kwargs["evidence"] = evidence.model_copy(
+            update={"result": evidence.result | {"transaction_ids": []}}
+        )
+        return await insert_financial_action(*cast(Any, args), **cast(Any, kwargs))
+
+    monkeypatch.setattr(
+        confirmation_service, "insert_financial_action", inconsistent_audit
+    )
+    failed = await client.post(
+        path.removesuffix("/preview") + "/confirm",
+        headers=headers(client),
+        json={
+            "expected_preview_version": before["preview_version"],
+            "preview_digest": before["preview_digest"],
+            "confirm_source": True,
+        },
+    )
+    assert failed.status_code == 500, failed.text
+    assert failed.json()["error"]["code"] == "internal_error"
+    assert (await client.get(path)).json() == before
+    async with financial_engine.connect() as connection:
+        for table in (
+            "transactions",
+            "transfer_links",
+            "financial_action_transactions",
+        ):
+            assert await connection.scalar(text(f"SELECT count(*) FROM {table}")) == 0
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT count(*) FROM financial_actions WHERE action_type='import_confirm'"
+                )
+            )
+            == 0
+        )
+        assert await connection.scalar(
+            text(
+                "SELECT revocation_action_id IS NULL FROM history_confirmations WHERE id=:id"
+            ),
+            {"id": history},
+        )
+        assert (
+            await connection.scalar(
+                text("SELECT facts_version FROM accounts WHERE id=:id"), {"id": target}
+            )
+            == 0
+        )
+
+
+async def test_confirm_accepts_unlinked_refund_and_one_side_of_unequal_transfer(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, _ = clients
+    primary = await account(client, "Unequal primary")
+    savings = await account(client, "Unequal savings")
+    uploaded = await upload(client, "unequal_transfer")
+    assert uploaded.status_code == 201, uploaded.text
+    path = uploaded.headers["location"]
+    mapping_items = (await client.get(path + "/mappings")).json()["items"]
+    published = await client.put(
+        path + "/mappings",
+        headers=headers(client),
+        json={
+            "expected_preview_version": uploaded.json()["preview_version"],
+            "mappings": [
+                {
+                    "mapping_id": item["mapping_id"],
+                    "account_id": primary
+                    if item["source_account_name"] == "Демо: основной"
+                    else savings,
+                }
+                for item in mapping_items
+            ],
+        },
+    )
+    assert published.status_code == 200, published.text
+    rows = (await client.get(path + "/rows")).json()["items"]
+    transfer = next(row for row in rows if row["sheet"] == "Переводы")
+    sides = {move["side"]: move["movement_id"] for move in transfer["movements"]}
+    refund = next(
+        row["movements"][0]["movement_id"]
+        for row in rows
+        if (row["sheet"], row["row_number"]) == ("Доходы", 4)
+    )
+    invalid = await client.patch(
+        path + "/decisions",
+        headers=headers(client),
+        json={
+            "expected_preview_version": published.json()["preview_version"],
+            "financial_decisions": [
+                {
+                    "movement_id": sides["outgoing"],
+                    "selection": {"kind": "transfer", "own_accounts": True},
+                }
+            ],
+        },
+    )
+    assert invalid.status_code == 422, invalid.text
+    saved = await client.patch(
+        path + "/decisions",
+        headers=headers(client),
+        json={
+            "expected_preview_version": published.json()["preview_version"],
+            "financial_decisions": [
+                {
+                    "movement_id": sides["incoming"],
+                    "selection": {"kind": "transfer", "own_accounts": True},
+                },
+                {
+                    "movement_id": refund,
+                    "selection": {
+                        "kind": "refund",
+                        "refund": {
+                            "operation": "confirm_unlinked",
+                            "unlinked_refund": True,
+                            "unverified_limit": True,
+                        },
+                    },
+                },
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    response = await client.post(
+        path.removesuffix("/preview") + "/confirm",
+        headers=headers(client),
+        json={
+            "expected_preview_version": saved.json()["preview_version"],
+            "preview_digest": saved.json()["preview_digest"],
+            "confirm_source": True,
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["accepted_result"]
+    transaction_ids = {
+        row["movement_id"]: row["transaction_id"] for row in result["movements"]
+    }
+    states = {row["transaction_id"]: row["state"] for row in result["classifications"]}
+    assert states[transaction_ids[sides["outgoing"]]]["kind"] == "unclassified"
+    assert states[transaction_ids[refund]]["category_origin"] == "manual"
+    assert result["transfer_links"][0]["outgoing_transaction_id"] is None
+    assert result["refunds"] == [
+        {"transaction_id": transaction_ids[refund], "original_transaction_id": None}
+    ]
+
+
+@pytest.mark.parametrize("competing", ["archive", "cancel"])
+@pytest.mark.parametrize("first", ["confirm", "competing"])
+async def test_confirm_serializes_with_archive_and_selected_fact_cancellation(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    competing: str,
+    first: str,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Concurrent Confirm"))
+    path, published, mappings = await map_approved_workbook(client, target)
+    rows = (await client.get(path + "/rows")).json()["items"]
+    movement = next(row["movements"][0] for row in rows if row["sheet"] == "Расходы")
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        prior = await book(
+            connection,
+            (movement["amount"],),
+            owner=owner,
+            account=target,
+            occurred_on=movement["occurred_on"],
+        )
+    refreshed = await client.put(
+        path + "/mappings",
+        headers=headers(client),
+        json={
+            "expected_preview_version": published.preview_version,
+            "mappings": mappings,
+        },
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    saved = await client.patch(
+        path + "/decisions",
+        headers=headers(client),
+        json={
+            "expected_preview_version": refreshed.json()["preview_version"],
+            "decisions": [
+                {
+                    "movement_id": movement["movement_id"],
+                    "decision": "link",
+                    "fact_id": str(prior.facts[0]),
+                }
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+
+    async def confirm() -> httpx.Response:
+        return await client.post(
+            path.removesuffix("/preview") + "/confirm",
+            headers=headers(client),
+            json={
+                "expected_preview_version": saved.json()["preview_version"],
+                "preview_digest": saved.json()["preview_digest"],
+                "confirm_source": True,
+            },
+        )
+
+    async def compete(connection: AsyncConnection) -> None:
+        if competing == "archive":
+            await archive_account(connection, prior)
+        else:
+            await cancel(connection, prior)
+
+    if first == "competing":
+        async with financial_engine.begin() as connection:
+            await compete(connection)
+            request = asyncio.create_task(confirm())
+            await wait_for_confirm_lock(connection, request)
+        response = await request
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "stale_preview"
+        return
+
+    holder: asyncio.Future[AsyncConnection] = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def accept_after_competitor(
+        session: AsyncSession, user_id: UUID, attempt_id: UUID, action_id: UUID
+    ) -> AttemptView:
+        holder.set_result(await session.connection())
+        await release.wait()
+        return await accept_attempt(session, user_id, attempt_id, action_id)
+
+    monkeypatch.setattr(confirmation_service, "accept_attempt", accept_after_competitor)
+    request = asyncio.create_task(confirm())
+    async with asyncio.timeout(5):
+        connection = await holder
+
+    async def commit_competitor() -> None:
+        async with financial_engine.begin() as other:
+            await compete(other)
+
+    writer = asyncio.create_task(commit_competitor())
+    try:
+        await wait_for_confirm_lock(connection, writer)
+    finally:
+        release.set()
+    accepted = await request
+    assert accepted.status_code == 200, accepted.text
+    if competing == "cancel":
+        with pytest.raises(DBAPIError) as caught:
+            await writer
+        assert getattr(caught.value.orig, "sqlstate", None) == "23514"
+    else:
+        await writer
+
+
 async def wait_for_confirm_lock(
-    holder: AsyncConnection, task: asyncio.Task[None]
+    holder: AsyncConnection, task: asyncio.Task[object]
 ) -> None:
     async with asyncio.timeout(4):
         while not await holder.scalar(
@@ -331,9 +876,11 @@ async def test_confirm_rechecks_saved_preview(
         await verify_preview(financial_engine, owner, updated)
 
 
+@pytest.mark.parametrize("accept", [False, True])
 async def test_confirm_accepts_all_links_and_rejects_changed_candidate(
     clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
     financial_engine: AsyncEngine,
+    accept: bool,
 ) -> None:
     client, _ = clients
     target = UUID(await account(client, "Main"))
@@ -399,6 +946,25 @@ async def test_confirm_accepts_all_links_and_rejects_changed_candidate(
         assert await connection.scalar(
             text("SELECT count(*) FROM financial_actions")
         ) == len(books)
+
+    if accept:
+        response = await client.post(
+            path.removesuffix("/preview") + "/confirm",
+            headers=headers(client),
+            json={
+                "expected_preview_version": ready.preview_version,
+                "preview_digest": ready.preview_digest,
+                "confirm_source": True,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["accepted_result"]["inserted_count"] == 0
+        assert response.json()["accepted_result"]["linked_count"] == len(books)
+        async with financial_engine.connect() as connection:
+            assert await connection.scalar(
+                text("SELECT facts_version FROM accounts WHERE id=:id"), {"id": target}
+            ) == len(books)
+        return
 
     async with financial_engine.begin() as connection:
         await classify(connection, books[0], books[0].facts[0])

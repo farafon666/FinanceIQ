@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4
@@ -22,10 +23,13 @@ from financeiq.modules.categories.service import (
 from financeiq.modules.imports.queries import (
     get_import_inserts,
     is_mixed_transfer_debit,
+    mixed_transfer_debits,
 )
 from financeiq.modules.transactions.contracts import (
     BasicTransactionKind,
     ConfirmUnlinkedRefund,
+    ImportedTransfer,
+    ImportFactDetails,
     InvalidImportedFact,
     LinkRefund,
     NewImportedFact,
@@ -46,6 +50,8 @@ from financeiq.modules.transactions.domain import (
     manual_category_direction,
     matches_kind_sign,
     refund_category_direction,
+    valid_refund_original,
+    valid_transfer_pair,
     validate_imported_facts,
 )
 from financeiq.modules.transactions.models import Transaction, TransferLink
@@ -245,12 +251,71 @@ async def create_imported_facts(
             raise InvalidImportedFact(
                 "The fact does not match its prepared import insert."
             )
-        if movement.mixed_transfer_debit and fact.kind != "unclassified":
+        if movement.mixed_transfer_debit and (
+            fact.kind != "unclassified" or fact.final_kind
+        ):
             raise InvalidImportedFact("A mixed transfer debit must be unclassified.")
 
     repository = TransactionRepository(session, user_id=user_id)
     await repository.insert_imported_facts(action_id=action_id, facts=facts)
     return tuple(fact.id for fact in facts)
+
+
+async def read_import_fact_states(
+    session: AsyncSession, *, user_id: UUID, transaction_ids: set[UUID]
+) -> dict[UUID, TransactionState]:
+    repository = TransactionRepository(session, user_id=user_id)
+    return {
+        fact.id: TransactionState.model_validate(fact, from_attributes=True)
+        for fact in await repository.get_active_facts(transaction_ids)
+    }
+
+
+async def read_import_fact_details(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    transaction_ids: set[UUID],
+    unlinked_ids: set[UUID],
+) -> dict[UUID, ImportFactDetails]:
+    repository = TransactionRepository(session, user_id=user_id)
+    history = await repository.last_refund_originals(unlinked_ids)
+    identities = transaction_ids | set(history.values())
+    facts = await repository.get_active_facts(identities)
+    totals = await repository.active_refund_totals(identities)
+    mixed = await mixed_transfer_debits(
+        session,
+        user_id=user_id,
+        movement_ids={fact.source_movement_id for fact in facts},
+    )
+    return {
+        fact.id: ImportFactDetails(
+            id=fact.id,
+            account_id=fact.account_id,
+            occurred_on=fact.occurred_on,
+            amount=fact.amount,
+            state=TransactionState.model_validate(fact, from_attributes=True),
+            mixed_transfer_debit=fact.source_movement_id in mixed,
+            refunded_amount=totals.get(fact.id, Decimal()),
+            last_refund_original_id=history.get(fact.id),
+        )
+        for fact in facts
+    }
+
+
+async def import_financial_relationships(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    action_id: UUID,
+    changes: dict[UUID, TransactionState],
+    links: Sequence[ImportedTransfer],
+) -> None:
+    if changes or links:
+        repository = TransactionRepository(session, user_id=user_id)
+        await repository.write_import_relationships(
+            action_id=action_id, changes=changes, links=links
+        )
 
 
 async def get_transaction(
@@ -574,7 +639,9 @@ async def confirm_transfer(
 
 
 def _validate_transfer_pair(first: Transaction, second: Transaction) -> None:
-    if first.account_id == second.account_id or first.amount != -second.amount:
+    if not valid_transfer_pair(
+        first.account_id, first.amount, second.account_id, second.amount
+    ):
         raise TransferConfirmationConflict
 
 
@@ -1026,11 +1093,15 @@ async def _prepare_refund_change(
         proposed = await repository.get_active_fact(choice.original_transaction_id)
         if proposed is None:
             raise RefundChangeNotFound
-        if (
-            proposed.id in (fact.id, fact.refund_of_transaction_id)
-            or proposed.kind not in ("income", "expense")
-            or (fact.amount > 0) == (proposed.amount > 0)
-            or fact.occurred_on < proposed.occurred_on
+        if proposed.id in (
+            fact.id,
+            fact.refund_of_transaction_id,
+        ) or not valid_refund_original(
+            fact.amount,
+            fact.occurred_on,
+            proposed.amount,
+            proposed.occurred_on,
+            proposed.kind,
         ):
             raise RefundChangeConflict
         proposed_summary = await _refund_original_summary(

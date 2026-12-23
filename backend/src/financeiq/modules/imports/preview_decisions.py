@@ -70,6 +70,22 @@ def saved_match_choices(plan: dict[str, JsonValue]) -> list[MatchChoice]:
     return choices
 
 
+def refresh_insert_categories(
+    plan: dict[str, JsonValue], rules: tuple[MatchingRule, ...], deadline: float
+) -> None:
+    for movement in _movements(plan).values():
+        remaining_preview_time(deadline)
+        if movement["decision"] == "insert":
+            category = suggest_insert_category(
+                rules,
+                cast("TransactionKind", movement["kind"]),
+                cast(str, movement["comment"]),
+            )
+            movement["category"] = (
+                category.model_dump(mode="json") if category else None
+            )
+
+
 def _apply_decision(
     movement: dict[str, JsonValue],
     decision: str,
@@ -237,4 +253,6 @@ def summarize_match_decisions(
     summary.required_actions = ["confirm_source"]
     if summary.pending_count:
         summary.required_actions.append("resolve_matches")
+    if plan.get("financial_review_required"):
+        summary.required_actions.append("review_financial_decisions")
     plan["summary"] = summary.model_dump(mode="json")

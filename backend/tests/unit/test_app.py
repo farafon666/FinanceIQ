@@ -98,6 +98,7 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/transactions/{transaction_id}/refund-change/preview",
                         "/api/v1/transactions/{transaction_id}/refund-change",
                         "/api/v1/imports",
+                        "/api/v1/imports/attempts/{attempt_id}/confirm",
                         "/api/v1/imports/attempts/{attempt_id}/preview",
                         "/api/v1/imports/attempts/{attempt_id}/preview/mappings",
                         "/api/v1/imports/attempts/{attempt_id}/preview/decisions",
