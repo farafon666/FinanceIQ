@@ -14,6 +14,7 @@ from financeiq.db.session import transaction
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
 from financeiq.modules.imports.preview import build_response, verify_confirm_preview
 from financeiq.modules.imports.preview_repository import (
+    AttemptView,
     PreviewConflict,
     accept_attempt,
     prepare_confirm_movements,
@@ -66,6 +67,9 @@ async def _confirm_once(
             confirm_source=request.confirm_source,
             deadline=deadline,
         )
+        if isinstance(plan, AttemptView):
+            return build_response(plan)
+
         # The preview budget applies to recomputing the plan, before any posting.
         # Restore the database defaults for the write and constraint checks.
         await session.execute(text("SET LOCAL statement_timeout TO DEFAULT"))

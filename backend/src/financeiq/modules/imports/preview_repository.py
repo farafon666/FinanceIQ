@@ -14,6 +14,7 @@ from sqlalchemy import (
     case,
     func,
     literal,
+    null,
     select,
     text,
     tuple_,
@@ -145,7 +146,11 @@ async def admit_workbook(
 
 
 async def read_attempt(
-    session: AsyncSession, user_id: UUID, attempt_id: UUID
+    session: AsyncSession,
+    user_id: UUID,
+    attempt_id: UUID,
+    *,
+    include_accepted_result: bool = True,
 ) -> AttemptView:
     attempt = ImportAttempt
     visible = and_(
@@ -161,7 +166,7 @@ async def read_attempt(
             case((visible, attempt.preview_plan["summary"])),
             case((visible, attempt.preview_plan["issue"])),
             case((visible, attempt.preview_plan["initial_budget_ms"].as_integer())),
-            FinancialAction.details["result"],
+            FinancialAction.details["result"] if include_accepted_result else null(),
             ImportCancellation.id,
         )
         .join(

@@ -30,6 +30,7 @@ from financeiq.modules.imports.confirm import confirm_import
 from financeiq.modules.imports.financial_decisions import InvalidFinancialDecision
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
 from financeiq.modules.imports.preview import (
+    AcceptedPreviewDigestMismatch,
     InvalidPreviewMappings,
     build_response,
     change_mappings,
@@ -144,6 +145,11 @@ class _ImportsRoute(SameOriginRoute):
                 return await route(request)
             except PreviewNotFound:
                 raise HTTPException(status_code=404) from None
+            except AcceptedPreviewDigestMismatch as error:
+                raise RequestConflict(
+                    error.code,
+                    "Импорт уже подтверждён. Откройте сохранённый результат импорта.",
+                ) from None
             except PreviewConflict as error:
                 raise RequestConflict(
                     error.code, _CONFLICT_MESSAGES[error.code]

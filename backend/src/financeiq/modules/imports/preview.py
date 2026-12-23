@@ -108,6 +108,11 @@ class InvalidPreviewMappings(ValueError):
         self.issues = issues
 
 
+class AcceptedPreviewDigestMismatch(PreviewConflict):
+    def __init__(self) -> None:
+        super().__init__("stale_preview")
+
+
 @dataclass(frozen=True)
 class VerifiedImportMovement:
     movement_id: UUID
@@ -727,11 +732,20 @@ async def verify_confirm_preview(
     preview_digest: str,
     confirm_source: bool,
     deadline: float,
-) -> VerifiedImportPlan:
-    """Verify a new Confirm in the caller's READ COMMITTED write transaction."""
+) -> VerifiedImportPlan | AttemptView:
+    """Resolve a retry or verify a new Confirm in the caller's transaction."""
     async with _preview_timer(deadline), _preview_database_budget(session, deadline):
         await lock_financial_owner(session, user_id)
-        before = await read_attempt(session, user_id, attempt_id)
+        before = await read_attempt(
+            session, user_id, attempt_id, include_accepted_result=False
+        )
+        if before.record.status == "accepted":
+            if confirm_source is not True:
+                raise PreviewConflict("preview_unavailable")
+            if before.record.preview_digest != bytes.fromhex(preview_digest):
+                raise AcceptedPreviewDigestMismatch()
+            return await lock_attempt(session, user_id, attempt_id)
+
         _require_editable_preview(before, expected_preview_version)
         previous = await read_preview_plan(session, user_id, attempt_id)
         mappings = await list_mappings(session, user_id, attempt_id)

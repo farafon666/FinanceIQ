@@ -261,11 +261,15 @@ def _exact_provenance(workbook: _Workbook) -> None:
 def _switch_to_1904_epoch(workbook: _Workbook) -> None:
     properties = ET.Element(f"{_MAIN}workbookPr", date1904="1")
     workbook.xml(_WORKBOOK).insert(0, properties)
+    _shift_dates(workbook, -1462)
+
+
+def _shift_dates(workbook: _Workbook, days: int) -> None:
     for index in (1, 2, 3):
         for row in workbook.rows(index)[2:]:
             date_cell = _required(row, f"{_MAIN}c[@r='A{row.attrib['r']}']")
             value = _required(date_cell, f"{_MAIN}v")
-            value.text = format(Decimal(value.text or "") - 1462, "f")
+            value.text = format(Decimal(value.text or "") + days, "f")
 
 
 def _workbook_with_upload_size(size: int) -> bytes:
@@ -608,3 +612,7 @@ def build_workbook(case_id: str) -> bytes:
 
 def workbook_with_repeated_purchases() -> bytes:
     return _generate(lambda workbook: _repeat_rows(workbook.rows(1), 2))
+
+
+def workbook_with_shifted_dates(days: int) -> bytes:
+    return _generate(lambda workbook: _shift_dates(workbook, days))
