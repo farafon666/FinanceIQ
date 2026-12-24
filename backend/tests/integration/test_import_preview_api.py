@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -60,6 +61,7 @@ from tests.support.financial import (
     linked_book,
 )
 from tests.support.money_manager_xlsx import (
+    CASES,
     build_workbook,
     workbook_with_repeated_purchases,
     workbook_with_shifted_dates,
@@ -789,6 +791,10 @@ async def test_confirm_replays_saved_result_after_response_is_lost(
     replay = await client.post(url, json=payload, headers=headers(client))
     assert replay.status_code == 200, replay.text
     assert replay.json() == result
+    reupload = await upload(client, "approved")
+    assert reupload.status_code == 200, reupload.text
+    assert reupload.headers["location"] == path
+    assert reupload.json() == result
 
     stale = await client.post(
         url, json=payload | {"preview_digest": "0" * 64}, headers=headers(client)
@@ -2132,35 +2138,112 @@ async def test_import_publishes_and_remaps_without_financial_changes(
 
 
 @pytest.mark.parametrize(
-    ("case", "status", "code", "has_totals"),
+    ("case", "status", "code"),
     [
-        ("empty_workbook", "preview", "empty_workbook", True),
-        ("late_invalid_headers", "rejected", "invalid_headers", False),
-        ("invalid_transfer_side", "preview", None, False),
+        (b"", 422, "empty_file"),
+        ("upload_size_exceeded", 413, "file_too_large"),
     ],
 )
-async def test_import_exposes_diagnostics_without_partial_totals(
+async def test_upload_rejects_empty_or_oversized_file_before_creating_attempt(
     clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    case: str | bytes,
+    status: int,
+    code: str,
+) -> None:
+    client, _ = clients
+    response = await upload(client, case)
+    assert response.status_code == status, response.text
+    assert response.json()["error"]["code"] == code
+    assert "location" not in response.headers
+    assert (await client.get(IMPORTS)).json() == {"items": [], "next_cursor": None}
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "issue_code"),
+    [
+        ("empty_workbook", "preview", "empty_workbook"),
+        ("truncated_zip", "rejected", "invalid_workbook"),
+        ("late_invalid_headers", "rejected", "invalid_headers"),
+        ("source_rows_exceeded", "rejected", "source_row_limit"),
+        ("partial_hidden_row", "preview", None),
+        ("invalid_transfer_side", "preview", None),
+    ],
+)
+async def test_import_exposes_diagnostics_and_blocks_confirm(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
     case: str,
     status: str,
-    code: str | None,
-    has_totals: bool,
+    issue_code: str | None,
 ) -> None:
     client, _ = clients
     response = await upload(client, case)
     assert response.status_code == 201, response.text
-    preview = response.json()
-    assert preview["status"] == status
-    assert (preview["issue"] or {}).get("code") == code
-    assert ((preview["summary"] or {}).get("totals") is not None) == has_totals
-    assert (await client.get(response.headers["location"])).json() == preview
-    if code is None:
-        rows = (await client.get(response.headers["location"] + "/rows")).json()[
-            "items"
-        ]
-        broken = next(row for row in rows if row["errors"])
-        assert broken["errors"][0]["side"] in ("incoming", "outgoing")
+    path = response.headers["location"]
+    published = Preview.model_validate(response.json())
+    assert published.status == status
+    if issue_code is not None:
+        assert published.issue is not None
+        assert published.issue.code == issue_code
+        assert published.issue.reason and published.issue.action
+        assert published.issue.row is None
+    else:
+        assert published.issue is None
+        diagnostic = CASES[case].diagnostic
+        assert diagnostic is not None
+        rows = (await client.get(f"{path}/rows")).json()["items"]
+        (broken,) = (row for row in rows if row["errors"])
+        assert (broken["sheet"], broken["row_number"]) == (
+            diagnostic.sheet,
+            diagnostic.row,
+        )
+        (error,) = broken["errors"]
+        assert (error["sheet"], error["row"], error["field"], error["side"]) == (
+            diagnostic.sheet,
+            diagnostic.row,
+            diagnostic.field,
+            diagnostic.side,
+        )
+        assert error["reason"] and error["action"]
         assert not broken["movements"]
+        assert any(row["movements"] for row in rows)
+        assert published.summary is not None
+        assert published.summary.invalid_row_count == 1
+        assert published.summary.required_actions == ["fix_source"]
+        assert published.summary.totals is None
+
+    if status == "rejected":
+        assert published.summary is None
+        assert published.preview_digest is None
+    elif case == "empty_workbook":
+        assert published.summary is not None
+        assert (
+            published.summary.source_row_count == published.summary.movement_count == 0
+        )
+
+    denied = await client.post(
+        confirm_url(path),
+        headers=headers(client),
+        json={
+            "expected_preview_version": published.preview_version or 1,
+            "preview_digest": published.preview_digest or "0" * 64,
+            "confirm_source": True,
+        },
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == "preview_unavailable"
+    assert published.accepted_result is None
+    assert (await client.get(path)).json() == response.json()
+    async with financial_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 0
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT count(*) FROM financial_actions WHERE action_type='import_confirm'"
+                )
+            )
+            == 0
+        )
 
 
 async def test_preview_match_and_observation_pages(
@@ -2574,6 +2657,173 @@ async def test_two_identical_purchases_can_both_be_selected_for_insert(
             "rule_id": rule.json()["id"],
             "origin": "rule",
         }
+
+    accepted = await client.post(
+        confirm_url(path),
+        headers=headers(client),
+        json=confirm_payload(Preview.model_validate(saved.json())),
+    )
+    assert accepted.status_code == 200, accepted.text
+    result = accepted.json()["accepted_result"]
+    assert (result["inserted_count"], result["linked_count"]) == (6, 0)
+    by_movement = {item["movement_id"]: item for item in result["movements"]}
+    first, second = (
+        by_movement[row["movements"][0]["movement_id"]] for row in purchases
+    )
+    assert first["decision"] == second["decision"] == "insert"
+    assert first["transaction_id"] != second["transaction_id"]
+    async with financial_engine.connect() as connection:
+        facts = (
+            await connection.execute(
+                text(
+                    "SELECT t.account_id, t.occurred_on, t.amount, a.currency_code "
+                    "FROM transactions t JOIN accounts a ON a.id=t.account_id "
+                    "WHERE t.id IN (:first, :second)"
+                ),
+                {
+                    "first": UUID(first["transaction_id"]),
+                    "second": UUID(second["transaction_id"]),
+                },
+            )
+        ).all()
+        first_fact, second_fact = facts
+        assert first_fact == second_fact
+        assert first_fact.account_id == UUID(target)
+        assert first_fact.amount == Decimal("-1000.00")
+        assert first_fact.currency_code == "RUB"
+
+
+async def test_overlapping_workbook_links_one_purchase_and_inserts_the_other(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient], financial_engine: AsyncEngine
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Overlap"))
+    first_path, first_preview, _ = await map_workbook(client, target)
+    first_rows = (await client.get(f"{first_path}/rows")).json()["items"]
+    (original_purchase,) = (
+        row["movements"][0]["movement_id"]
+        for row in first_rows
+        if (row["sheet"], row["row_number"]) == ("Расходы", 3)
+    )
+    first = await client.post(
+        confirm_url(first_path),
+        json=confirm_payload(first_preview),
+        headers=headers(client),
+    )
+    assert first.status_code == 200, first.text
+    first_result = first.json()["accepted_result"]
+    original_id = next(
+        move["transaction_id"]
+        for move in first_result["movements"]
+        if move["movement_id"] == original_purchase
+    )
+
+    path, published, _ = await map_workbook(
+        client, target, workbook_with_repeated_purchases()
+    )
+    assert published.batch_id != first_preview.batch_id
+    assert published.summary is not None
+    assert published.summary.pending_count == 6
+    rows = (await client.get(f"{path}/rows")).json()["items"]
+    decisions = []
+    for row in rows:
+        for movement in row["movements"]:
+            movement_id = movement["movement_id"]
+            group = movement["proposal"]["match_group_id"]
+            matches = await client.get(
+                f"{path}/matches/{group}", params={"movement_id": movement_id}
+            )
+            assert matches.status_code == 200, matches.text
+            (candidate,) = matches.json()["items"]
+            assert candidate["match"] == "exact"
+            if row["sheet"] == "Расходы":
+                assert candidate["fact_id"] == original_id
+                if row["row_number"] == 4:
+                    decisions.append({"movement_id": movement_id, "decision": "insert"})
+                    continue
+            decisions.append(
+                {
+                    "movement_id": movement_id,
+                    "decision": "link",
+                    "fact_id": candidate["fact_id"],
+                }
+            )
+
+    saved = await client.patch(
+        f"{path}/decisions",
+        headers=headers(client),
+        json={
+            "expected_preview_version": published.preview_version,
+            "decisions": decisions,
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    accepted = await client.post(
+        confirm_url(path),
+        headers=headers(client),
+        json=confirm_payload(Preview.model_validate(saved.json())),
+    )
+    assert accepted.status_code == 200, accepted.text
+    result = accepted.json()["accepted_result"]
+    assert (result["inserted_count"], result["linked_count"]) == (1, 5)
+    (new_id,) = (
+        move["transaction_id"]
+        for move in result["movements"]
+        if move["decision"] == "insert"
+    )
+    assert new_id not in {move["transaction_id"] for move in first_result["movements"]}
+
+    async with financial_engine.connect() as connection:
+        purchases = await connection.execute(
+            text(
+                "SELECT r.row_number, m.decision, m.result_transaction_id "
+                "FROM import_movements m JOIN import_rows r ON r.id=m.row_id "
+                "WHERE m.attempt_id=:attempt AND r.sheet_name='Расходы' "
+                "ORDER BY r.row_number"
+            ),
+            {"attempt": published.attempt_id},
+        )
+        assert [tuple(purchase) for purchase in purchases] == [
+            (3, "link", UUID(original_id)),
+            (4, "insert", UUID(new_id)),
+        ]
+        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 8
+
+
+async def test_same_workbook_can_be_confirmed_independently_by_each_owner(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient], financial_engine: AsyncEngine
+) -> None:
+    workbook = build_workbook("approved")
+    batches: set[UUID] = set()
+    attempts: set[UUID] = set()
+    facts: set[UUID] = set()
+    for client, label in zip(clients, ("First", "Other"), strict=True):
+        target = UUID(await account(client, label))
+        path, published, _ = await map_workbook(client, target, workbook)
+        accepted = await client.post(
+            confirm_url(path), json=confirm_payload(published), headers=headers(client)
+        )
+        assert accepted.status_code == 200, accepted.text
+        result = accepted.json()["accepted_result"]
+        assert (result["inserted_count"], result["linked_count"]) == (7, 0)
+        history = await client.get(IMPORTS)
+        assert history.status_code == 200, history.text
+        (entry,) = history.json()["items"]
+        assert entry["batch_id"] == str(published.batch_id)
+        assert entry["latest_attempt"]["attempt_id"] == str(published.attempt_id)
+        batches.add(published.batch_id)
+        attempts.add(published.attempt_id)
+        owner_facts = {UUID(move["transaction_id"]) for move in result["movements"]}
+        facts.update(owner_facts)
+        async with financial_engine.connect() as connection:
+            persisted = await connection.scalars(
+                text("SELECT id FROM transactions WHERE account_id=:account"),
+                {"account": target},
+            )
+            assert set(persisted) == owner_facts
+
+    assert len(batches) == len(attempts) == 2
+    assert len(facts) == 14
 
 
 async def test_expired_and_cancelled_reuploads_return_saved_state(
