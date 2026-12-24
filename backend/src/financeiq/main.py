@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +40,13 @@ from financeiq.modules.categories.schemas import (
     RulePatchRequest,
     RulePrioritiesRequest,
 )
+from financeiq.modules.imports.cleanup import run_import_cleanup
 from financeiq.modules.imports.preview_schemas import (
     MappingRequest,
     MatchDecisionsRequest,
 )
 from financeiq.modules.imports.router import IMPORTS_PREFIX
-from financeiq.modules.imports.upload import ImportAdmission
+from financeiq.modules.imports.upload import ImportAdmission, WorkbookStorage
 from financeiq.modules.transactions.router import TRANSACTIONS_PREFIX
 from financeiq.modules.transactions.schemas import (
     RefundChangePreviewRequest,
@@ -94,10 +95,14 @@ class _FinanceIQAPI(FastAPI):
         return schema
 
 
-async def _stop_auth_cleanup(task: asyncio.Task[None]) -> None:
-    task.cancel()
-    with suppress(asyncio.CancelledError):
-        await task
+async def _stop_maintenance(*tasks: asyncio.Task[None]) -> None:
+    for task in tasks:
+        task.cancel()
+    for outcome in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(outcome, BaseException) and not isinstance(
+            outcome, asyncio.CancelledError
+        ):
+            raise outcome
 
 
 def create_app(*, env_file: Path | None = None) -> FastAPI:
@@ -120,11 +125,21 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
         try:
             factory = create_session_factory(engine)
             application.state.session_factory = factory
-            cleanup = asyncio.create_task(run_auth_cleanup(factory))
+            auth_cleanup = asyncio.create_task(run_auth_cleanup(factory))
+            import_ready: asyncio.Event = application.state.import_cleanup_ready
+            import_ready.clear()
+            import_cleanup = asyncio.create_task(
+                run_import_cleanup(
+                    factory,
+                    application.state.import_admission,
+                    application.state.import_storage,
+                    import_ready,
+                )
+            )
             try:
                 yield
             finally:
-                await finish_cleanup(_stop_auth_cleanup(cleanup))
+                await finish_cleanup(_stop_maintenance(auth_cleanup, import_cleanup))
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -149,6 +164,8 @@ def create_app(*, env_file: Path | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.import_admission = ImportAdmission()
+    app.state.import_cleanup_ready = asyncio.Event()
+    app.state.import_storage = WorkbookStorage()
     app.state.public_origin = settings.public_origin or "https://localhost:8000"
     app.add_exception_handler(DatabaseError, database_error_handler)
     app.add_exception_handler(HTTPException, http_error_handler)

@@ -284,6 +284,81 @@ class ComposeIntegrationTests(unittest.TestCase):
         self.assertEqual(len(history.json()["accepted_result"]["movements"]), 20_000)
         self.assertEqual(self.sql("SELECT count(*) FROM transactions"), "20000")
 
+    def check_import_recovery_after_backend_kill(self) -> None:
+        interrupted, expired = uuid4(), uuid4()
+        self.sql(f"""
+            WITH anchor AS (SELECT statement_timestamp() AS ts),
+            batches AS (
+                INSERT INTO import_batches(id,user_id,source_code,format_code,file_sha256,byte_size)
+                SELECT gen_random_uuid(),id,'money_manager','money_manager_xlsx_v1',digest,10
+                FROM users CROSS JOIN (VALUES
+                    (decode(repeat('a1',32),'hex')), (decode(repeat('a2',32),'hex'))
+                ) AS specimens(digest)
+                RETURNING id,user_id,file_sha256
+            )
+            INSERT INTO import_attempts(id,user_id,batch_id,attempt_number,received_at,
+                expires_at,parser_version)
+            SELECT specimen.attempt,b.user_id,b.id,1,anchor.ts - specimen.age,
+                anchor.ts - specimen.age + interval '86400 seconds','money_manager_xlsx_v1'
+            FROM batches b CROSS JOIN anchor
+            JOIN (VALUES
+                ('{interrupted}'::uuid,decode(repeat('a1',32),'hex'),interval '1 minute'),
+                ('{expired}'::uuid,decode(repeat('a2',32),'hex'),interval '2 days')
+            ) AS specimen(attempt,digest,age) ON b.file_sha256=specimen.digest
+        """)
+        self.sql(f"""
+            INSERT INTO import_rows(id,user_id,attempt_id,sheet_name,row_number,raw_payload)
+            SELECT gen_random_uuid(),user_id,id,'Расходы',3,'{{}}'::jsonb
+            FROM import_attempts WHERE id IN ('{interrupted}','{expired}')
+        """)
+        orphan_name = self.compose(
+            "exec",
+            "-T",
+            "backend",
+            "python",
+            "-c",
+            "import os\n"
+            "from financeiq.modules.imports.upload import WorkbookStorage\n"
+            "with WorkbookStorage().temporary_workbook() as path:\n"
+            "    path.write_bytes(b'synthetic workbook residue')\n"
+            "    print(path, flush=True)\n"
+            "    os._exit(0)\n",
+        ).stdout.strip()
+        self.compose("exec", "-T", "backend", "test", "-f", orphan_name)
+        self.compose("kill", "-s", "SIGKILL", "backend")
+        self.compose("start", "backend")
+        self.wait_health("backend", "healthy")
+
+        self.assertEqual(
+            self.sql(
+                f"SELECT status,content_present,error_code FROM import_attempts "
+                f"WHERE id='{interrupted}'"
+            ),
+            "rejected|t|parse_interrupted",
+        )
+        self.assertEqual(
+            self.sql(
+                f"SELECT status,content_present,content_purged_at IS NOT NULL "
+                f"FROM import_attempts WHERE id='{expired}'"
+            ),
+            "expired|f|t",
+        )
+        self.assertEqual(
+            self.sql(f"SELECT count(*) FROM import_rows WHERE attempt_id='{expired}'"),
+            "0",
+        )
+        removed = self.compose(
+            "exec", "-T", "backend", "test", "-e", orphan_name, check=False
+        )
+        self.assertEqual(removed.returncode, 1)
+        self.assertEqual(self.sql("SELECT count(*) FROM transactions"), "20000")
+        self.assertEqual(
+            self.sql(
+                "SELECT movement_count FROM import_attempts WHERE status='accepted'"
+            ),
+            "20000",
+        )
+
     def test_lifecycle_readiness_persistence_and_migration_failure(self) -> None:
         self.up()
         self.assertEqual(self.sql("SHOW log_error_verbosity"), "terse")
@@ -342,10 +417,11 @@ class ComposeIntegrationTests(unittest.TestCase):
             self.assertEqual(login.status_code, 204)
             auth_cookies = httpx.Cookies(client.cookies)
             self.sensitive_values.extend(auth_cookies.values())
+        self.check_import_recovery_after_backend_kill()
         current = self.compose(
             "run", "--rm", "--no-deps", "migrate", "migrate", "current"
         )
-        self.assertIn("0022 (head)", current.stdout)
+        self.assertIn("0023 (head)", current.stdout)
         self.compose("run", "--rm", "--no-deps", "migrate", "migrate", "check")
 
         for service, targets in (

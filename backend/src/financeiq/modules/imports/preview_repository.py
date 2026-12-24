@@ -27,8 +27,12 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from financeiq.db.financial_actions import FinancialAction
 from financeiq.db.locks import lock_financial_owner, lock_financial_rows
+from financeiq.modules.imports.attempt_status import INTERRUPTED_ERROR_CODE
 from financeiq.modules.imports.deadline import remaining_preview_time
+from financeiq.modules.imports.lifecycle_repository import purge_attempt
 from financeiq.modules.imports.limits import (
+    MAX_PENDING_WORKBOOKS,
+    PREVIEW_LIFETIME_SECONDS,
     WORKBOOK_MAX_MOVEMENTS,
     WORKBOOK_MAX_SOURCE_ROWS,
 )
@@ -96,24 +100,21 @@ class StagedSource:
 
 
 async def admit_workbook(
-    session: AsyncSession, user_id: UUID, workbook: ReceivedWorkbook
+    session: AsyncSession,
+    user_id: UUID,
+    workbook: ReceivedWorkbook,
+    *,
+    retry_attempt_id: UUID | None = None,
 ) -> tuple[UUID, bool]:
     await lock_financial_owner(session, user_id)
+    if retry_attempt_id is not None:
+        return await _retry_workbook(session, user_id, workbook, retry_attempt_id)
     repeat = await find_repeated_workbook(
         session, user_id=user_id, file_sha256=workbook.file_sha256
     )
     if repeat is not None and repeat.attempt is not None:
         return repeat.attempt.id, False
-    count = await session.scalar(
-        select(func.count())
-        .select_from(ImportAttempt)
-        .where(
-            ImportAttempt.user_id == user_id,
-            ImportAttempt.status != "accepted",
-            ImportAttempt.content_present,
-        )
-    )
-    if count is not None and count >= 3:
+    if await _content_limit_reached(session, user_id):
         raise PreviewConflict("import_content_limit")
     if repeat is None:
         batch_id = uuid4()
@@ -130,19 +131,112 @@ async def admit_workbook(
         await session.flush()
     else:
         batch_id = repeat.batch_id
+    return _new_attempt(session, user_id, workbook, batch_id, 1), True
+
+
+async def _content_limit_reached(
+    session: AsyncSession, user_id: UUID, *, except_batch_id: UUID | None = None
+) -> bool:
+    attempt = ImportAttempt
+    statement = select(func.count(attempt.batch_id.distinct())).where(
+        attempt.user_id == user_id,
+        attempt.status != "accepted",
+        attempt.content_present,
+    )
+    if except_batch_id is not None:
+        statement = statement.where(attempt.batch_id != except_batch_id)
+    count = await session.scalar(statement)
+    return count is not None and count >= MAX_PENDING_WORKBOOKS
+
+
+def _new_attempt(
+    session: AsyncSession,
+    user_id: UUID,
+    workbook: ReceivedWorkbook,
+    batch_id: UUID,
+    number: int,
+) -> UUID:
     attempt_id = uuid4()
     session.add(
         ImportAttempt(
             id=attempt_id,
             user_id=user_id,
             batch_id=batch_id,
-            attempt_number=1,
+            attempt_number=number,
             received_at=workbook.received_at,
-            expires_at=workbook.received_at + timedelta(hours=24),
+            expires_at=workbook.received_at
+            + timedelta(seconds=PREVIEW_LIFETIME_SECONDS),
             parser_version=FORMAT_CODE,
         )
     )
-    return attempt_id, True
+    return attempt_id
+
+
+async def _retry_workbook(
+    session: AsyncSession,
+    user_id: UUID,
+    workbook: ReceivedWorkbook,
+    attempt_id: UUID,
+) -> tuple[UUID, bool]:
+    view = await lock_attempt(
+        session, user_id, attempt_id, include_accepted_result=False
+    )
+    previous = view.record
+    if previous.status == "accepted":
+        raise PreviewConflict("preview_unavailable")
+    if view.workbook_sha != workbook.file_sha256:
+        raise PreviewConflict("import_file_mismatch")
+    attempt = ImportAttempt
+    scope = (attempt.user_id == user_id, attempt.batch_id == previous.batch_id)
+    successor = await session.scalar(
+        select(attempt.id)
+        .where(*scope, attempt.attempt_number > previous.attempt_number)
+        .order_by(attempt.attempt_number)
+        .limit(1)
+    )
+    if successor is not None:
+        return successor, False
+    # The caller holds this owner's admission slot throughout. A processing
+    # attempt found here has no active upload to finish it.
+    has_errors = view.summary is not None and (
+        view.summary["invalid_row_count"] != 0 or view.summary["movement_count"] == 0
+    )
+    if previous.status == "preview" and not view.expired and not has_errors:
+        raise PreviewConflict("preview_unavailable")
+    if await _content_limit_reached(
+        session, user_id, except_batch_id=previous.batch_id
+    ):
+        raise PreviewConflict("import_content_limit")
+    if previous.status not in ("expired", "abandoned"):
+        if previous.status == "processing" and not view.expired:
+            previous.error_code = INTERRUPTED_ERROR_CODE
+        previous.status = "expired" if view.expired else "abandoned"
+    await purge_attempt(session, previous)
+    return (
+        _new_attempt(
+            session, user_id, workbook, previous.batch_id, previous.attempt_number + 1
+        ),
+        True,
+    )
+
+
+async def require_attempt_owner(
+    session: AsyncSession, user_id: UUID, attempt_id: UUID
+) -> None:
+    if await _find_attempt_batch(session, user_id, attempt_id) is None:
+        raise PreviewNotFound()
+
+
+async def _find_attempt_batch(
+    session: AsyncSession, user_id: UUID, attempt_id: UUID
+) -> UUID | None:
+    return (
+        await session.execute(
+            select(ImportAttempt.batch_id).where(
+                ImportAttempt.user_id == user_id, ImportAttempt.id == attempt_id
+            )
+        )
+    ).scalar_one_or_none()
 
 
 async def read_attempt(
@@ -203,13 +297,10 @@ async def lock_attempt(
     attempt_id: UUID,
     *,
     account_ids: Sequence[UUID] = (),
+    include_accepted_result: bool = True,
 ) -> AttemptView:
     await lock_financial_owner(session, user_id)
-    batch_id = await session.scalar(
-        select(ImportAttempt.batch_id).where(
-            ImportAttempt.user_id == user_id, ImportAttempt.id == attempt_id
-        )
-    )
+    batch_id = await _find_attempt_batch(session, user_id, attempt_id)
     if batch_id is None:
         raise PreviewNotFound()
     await lock_financial_rows(
@@ -219,7 +310,9 @@ async def lock_attempt(
         batch_ids=(batch_id,),
         attempt_ids=(attempt_id,),
     )
-    return await read_attempt(session, user_id, attempt_id)
+    return await read_attempt(
+        session, user_id, attempt_id, include_accepted_result=include_accepted_result
+    )
 
 
 async def read_preview_plan(

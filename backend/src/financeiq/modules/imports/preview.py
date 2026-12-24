@@ -15,12 +15,17 @@ from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from financeiq.db.errors import finish_cleanup
 from financeiq.db.locks import lock_financial_owner, lock_financial_rows
 from financeiq.db.session import session_scope, transaction
 from financeiq.modules.accounts.queries import active_rub_account_ids
 from financeiq.modules.categories.domain import MatchingRule
 from financeiq.modules.categories.rule_service import load_matching_rules
-from financeiq.modules.imports.attempt_status import effective_attempt_status
+from financeiq.modules.imports.attempt_status import (
+    INTERRUPTED_ERROR_CODE,
+    effective_attempt_status,
+)
+from financeiq.modules.imports.cleanup import reject_interrupted_attempt
 from financeiq.modules.imports.deadline import (
     limit_preview_database_wait,
     remaining_preview_time,
@@ -277,66 +282,100 @@ async def prepare_workbook(
     workbook: ReceivedWorkbook,
     *,
     deadline: float,
+    retry_attempt_id: UUID | None = None,
 ) -> tuple[Preview, bool]:
-    async with _preview_timer(deadline), session_scope(sessions) as session:
-        async with _preview_transaction(session, deadline):
-            attempt_id, created = await admit_workbook(session, user_id, workbook)
-            if not created:
-                return build_response(
-                    await read_attempt(session, user_id, attempt_id)
-                ), False
-
-        try:
-            result = await stage_workbook(
-                sessions,
-                workbook,
-                user_id=user_id,
-                attempt_id=attempt_id,
-                deadline=deadline,
-            )
-        except StagingConflict:
-            raise PreviewConflict("preview_unavailable") from None
-
-        if isinstance(result, ParserIssue):
-            async with _preview_transaction(session, deadline, snapshot=True):
-                return build_response(
-                    await read_attempt(session, user_id, attempt_id)
-                ), True
-
-        async with _preview_transaction(session, deadline):
-            view = await lock_attempt(session, user_id, attempt_id)
-            if view.expired or view.record.status != "processing":
-                raise PreviewConflict("preview_unavailable")
-            summary = await summarize_staging(session, view.record)
-            if summary.invalid_row_count:
-                summary.required_actions = ["fix_source"]
-            elif summary.movement_count:
-                summary.required_actions = ["map_accounts", "confirm_source"]
-                summary.warnings = [_HISTORY_WARNING, _ACCOUNT_WARNING]
-            plan: dict[str, JsonValue] = {"summary": summary.model_dump(mode="json")}
-            if result.issue is not None:
-                plan["issue"] = Diagnostic.from_parser(result.issue).model_dump(
-                    mode="json"
+    active_attempt = None
+    try:
+        async with _preview_timer(deadline), session_scope(sessions) as session:
+            async with _preview_transaction(session, deadline):
+                attempt_id, created = await admit_workbook(
+                    session, user_id, workbook, retry_attempt_id=retry_attempt_id
                 )
-            _publish(view, plan, deadline, first=True)
-            assert view.record.preview_plan is not None
-            if "map_accounts" in summary.required_actions:
-                view.record.preview_plan["initial_budget_ms"] = int(
-                    remaining_preview_time(deadline) * 1000
-                )
-            response = Preview(
-                batch_id=view.record.batch_id,
-                attempt_id=attempt_id,
-                status="preview",
-                expires_at=view.record.expires_at,
-                preview_version=view.record.preview_version,
-                preview_digest=view.record.preview_digest.hex()
-                if view.record.preview_digest
-                else None,
-                summary=summary,
-                issue=Diagnostic.from_parser(result.issue) if result.issue else None,
+                if not created:
+                    return build_response(
+                        await read_attempt(session, user_id, attempt_id)
+                    ), False
+                active_attempt = attempt_id
+            response = await _stage_preview(
+                session, sessions, user_id, attempt_id, workbook, deadline
             )
         return response, True
+    except (Exception, asyncio.CancelledError) as error:
+        if active_attempt is not None:
+            code = (
+                error.reason.value
+                if isinstance(error, ParseWorkerError)
+                else INTERRUPTED_ERROR_CODE
+            )
+            await finish_cleanup(
+                reject_interrupted_attempt(sessions, user_id, active_attempt, code)
+            )
+        raise
+
+
+async def _stage_preview(
+    session: AsyncSession,
+    sessions: Callable[[], AsyncSession],
+    user_id: UUID,
+    attempt_id: UUID,
+    workbook: ReceivedWorkbook,
+    deadline: float,
+) -> Preview:
+    try:
+        result = await stage_workbook(
+            sessions,
+            workbook,
+            user_id=user_id,
+            attempt_id=attempt_id,
+            deadline=deadline,
+        )
+    except StagingConflict:
+        raise PreviewConflict("preview_unavailable") from None
+
+    if isinstance(result, ParserIssue):
+        async with _preview_transaction(session, deadline, snapshot=True):
+            return build_response(await read_attempt(session, user_id, attempt_id))
+
+    async with _preview_transaction(session, deadline):
+        view = await lock_attempt(session, user_id, attempt_id)
+        if view.expired or view.record.status != "processing":
+            raise PreviewConflict("preview_unavailable")
+        summary = await summarize_staging(session, view.record)
+        if summary.invalid_row_count:
+            summary.required_actions = ["fix_source"]
+        elif summary.movement_count:
+            summary.required_actions = ["map_accounts", "confirm_source"]
+            summary.warnings = [_HISTORY_WARNING, _ACCOUNT_WARNING]
+        serialized_summary = summary.model_dump(mode="json")
+        plan: dict[str, JsonValue] = {"summary": serialized_summary}
+        issue = (
+            Diagnostic.from_parser(result.issue).model_dump(mode="json")
+            if result.issue is not None
+            else None
+        )
+        if issue is not None:
+            plan["issue"] = issue
+        _publish(view, plan, deadline, first=True)
+        assert view.record.preview_plan is not None
+        if "map_accounts" in summary.required_actions:
+            view.record.preview_plan["initial_budget_ms"] = int(
+                remaining_preview_time(deadline) * 1000
+            )
+        return build_response(replace(view, summary=serialized_summary, issue=issue))
+
+
+async def abandon_attempt(
+    session: AsyncSession, user_id: UUID, attempt_id: UUID
+) -> Preview:
+    async with transaction(session):
+        view = await lock_attempt(
+            session, user_id, attempt_id, include_accepted_result=False
+        )
+        if view.record.status == "accepted":
+            raise PreviewConflict("preview_unavailable")
+        if not view.expired and view.record.status not in ("abandoned", "expired"):
+            view.record.status = "abandoned"
+        return build_response(view)
 
 
 def _choice_issue(code: str, reason: str, mapping_id: UUID) -> Diagnostic:

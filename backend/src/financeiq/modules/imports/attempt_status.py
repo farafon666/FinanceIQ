@@ -2,6 +2,8 @@
 
 from typing import Literal, cast
 
+INTERRUPTED_ERROR_CODE = "parse_interrupted"
+
 type PreviewStatus = Literal[
     "processing", "preview", "rejected", "expired", "abandoned", "accepted"
 ]

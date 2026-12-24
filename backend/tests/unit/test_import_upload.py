@@ -18,6 +18,7 @@ from financeiq.modules.imports.upload import (
     ImportAdmission,
     UploadError,
     UploadFailure,
+    WorkbookStorage,
     receive_workbook,
 )
 from tests.support.money_manager_xlsx import build_workbook
@@ -32,6 +33,27 @@ OPEN = (
     b"Content-Type: application/octet-stream\r\n\r\n"
 )
 CLOSE = b"\r\n--financeiq-test--\r\n"
+
+
+async def test_storage_sweeps_orphans_and_keeps_active_and_unmanaged_files(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "imports"
+    storage = WorkbookStorage(root)
+    with storage.temporary_workbook() as current:
+        current.write_bytes(b"active")
+        orphan = root / "financeiq-import-aaaaaaaa"
+        orphan.mkdir()
+        (orphan / "workbook.xlsx").write_bytes(b"orphan")
+        unmanaged = root / "other"
+        unmanaged.mkdir()
+        (unmanaged / "workbook.xlsx").write_bytes(b"unmanaged")
+        assert storage.cleanup_orphans()
+        assert not orphan.exists()
+        assert current.read_bytes() == b"active"
+        assert (unmanaged / "workbook.xlsx").read_bytes() == b"unmanaged"
+    assert not current.exists()
+    assert storage.cleanup_orphans()
 
 
 async def chunks(*parts: bytes) -> AsyncIterator[bytes]:

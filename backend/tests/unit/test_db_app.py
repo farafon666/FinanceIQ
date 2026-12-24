@@ -36,6 +36,8 @@ class DatabaseApplicationTests(unittest.TestCase):
             "postgresql+asyncpg://test:secret-sentinel@127.0.0.1:5432/financeiq_test"
         )
         self.enterContext(patch.dict(os.environ, environment, clear=True))
+        self.enterContext(patch("financeiq.main.run_import_cleanup", new=AsyncMock()))
+        self.enterContext(patch("financeiq.main.run_auth_cleanup", new=AsyncMock()))
 
     def test_factory_and_health_do_not_connect_for_the_request(self) -> None:
         with patch("asyncpg.connect", new=AsyncMock()) as connect:

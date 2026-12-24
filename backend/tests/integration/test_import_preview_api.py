@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 from time import monotonic
 from uuid import UUID, uuid4
 
@@ -15,15 +16,23 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+)
 
+from financeiq.db.errors import DatabaseError
 from financeiq.db.financial_actions import insert_financial_action
 from financeiq.db.session import create_session_factory, transaction
 from financeiq.main import create_app
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
+from financeiq.modules.imports import cleanup as import_cleanup
 from financeiq.modules.imports import confirm as confirmation_service
 from financeiq.modules.imports import preview, staging
 from financeiq.modules.imports import router as import_router
+from financeiq.modules.imports.lifecycle_repository import purge_attempt
 from financeiq.modules.imports.models import ImportAttempt
 from financeiq.modules.imports.preview_repository import (
     AttemptView,
@@ -33,8 +42,14 @@ from financeiq.modules.imports.preview_repository import (
     persist_mapping_choices,
 )
 from financeiq.modules.imports.preview_schemas import ConfirmImportRequest, Preview
-from financeiq.modules.imports.upload import ReceivedWorkbook, receive_workbook
+from financeiq.modules.imports.upload import (
+    ImportAdmission,
+    ReceivedWorkbook,
+    WorkbookStorage,
+    receive_workbook,
+)
 from financeiq.modules.imports.xlsx_parser import parse_workbook
+from financeiq.modules.imports.xlsx_supervisor import ParseFailure, ParseWorkerError
 from financeiq.modules.imports.xlsx_types import WorkbookEvent
 from tests.support.financial import (
     archive_account,
@@ -61,6 +76,7 @@ async def clients(
     runtime_postgres: TestPostgres,
     financial_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, httpx.AsyncClient]]:
     monkeypatch.setenv("FINANCEIQ_APP_ENV", "test")
     monkeypatch.setenv("FINANCEIQ_PUBLIC_ORIGIN", ORIGIN)
@@ -87,6 +103,7 @@ async def clients(
         monkeypatch.setattr(staging, "parse_received_workbook", local_parser)
 
     app = create_app()
+    app.state.import_storage = WorkbookStorage(tmp_path / "imports")
     transport = httpx.ASGITransport(app=app, client=("192.0.2.1", 12345))
     async with (
         app.router.lifespan_context(app),
@@ -97,6 +114,8 @@ async def clients(
             transport=transport, base_url=ORIGIN, headers={"Origin": ORIGIN}
         ) as other,
     ):
+        async with asyncio.timeout(5):
+            await app.state.import_cleanup_ready.wait()
         for label, client in (("first", first), ("other", other)):
             credentials = {
                 "email": f"{label}@example.org",
@@ -116,9 +135,11 @@ def headers(client: httpx.AsyncClient) -> dict[str, str]:
     return {CSRF_HEADER: client.cookies[CSRF_COOKIE]}
 
 
-async def upload(client: httpx.AsyncClient, case: str | bytes) -> httpx.Response:
+async def upload(
+    client: httpx.AsyncClient, case: str | bytes, *, path: str = IMPORTS
+) -> httpx.Response:
     return await client.post(
-        IMPORTS,
+        path,
         headers=headers(client),
         files={
             "file": (
@@ -127,6 +148,281 @@ async def upload(client: httpx.AsyncClient, case: str | bytes) -> httpx.Response
             )
         },
     )
+
+
+async def test_abandon_and_retry_keep_identity_and_close_the_old_preview(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, other = clients
+    target = UUID(await account(client, "Main"))
+    path, published, _ = await map_workbook(client, target)
+    attempt = path.removesuffix("/preview")
+    retry = f"{attempt}/retry"
+    abandon = f"{attempt}/abandon"
+    assert (await upload(other, "approved", path=retry)).status_code == 404
+    assert (await other.post(abandon, headers=headers(other))).status_code == 404
+    assert (await upload(client, "approved", path=retry)).status_code == 409
+    stopped = await client.post(abandon, headers=headers(client))
+    assert stopped.status_code == 200
+    assert stopped.json()["status"] == "abandoned"
+    assert stopped.json()["preview_digest"] is None
+    assert (
+        await client.post(abandon, headers=headers(client))
+    ).json() == stopped.json()
+    assert (await client.get(path + "/rows")).status_code == 409
+    assert (await upload(client, "approved")).json() == stopped.json()
+    wrong_file = await upload(client, "empty_workbook", path=retry)
+    assert wrong_file.status_code == 409
+    assert wrong_file.json()["error"]["code"] == "import_file_mismatch"
+
+    restarted = await upload(client, "approved", path=retry)
+    assert restarted.status_code == 201, restarted.text
+    fresh = Preview.model_validate(restarted.json())
+    assert fresh.batch_id == published.batch_id
+    assert fresh.attempt_id != published.attempt_id
+    assert fresh.preview_digest != published.preview_digest
+    assert fresh.expires_at > published.expires_at
+    mappings = await client.get(restarted.headers["location"] + "/mappings")
+    assert mappings.json()["items"]
+    assert all(item["account_id"] is None for item in mappings.json()["items"])
+    replay = await upload(client, "approved", path=retry)
+    assert replay.status_code == 200
+    assert replay.json() == restarted.json()
+    denied = await client.post(
+        confirm_url(path), headers=headers(client), json=confirm_payload(published)
+    )
+    assert denied.status_code == 409
+
+
+async def test_worker_failure_is_visible_and_retryable(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = clients
+
+    @asynccontextmanager
+    async def stalled(
+        workbook: ReceivedWorkbook, *, deadline: float
+    ) -> AsyncIterator[AsyncIterator[WorkbookEvent]]:
+        raise ParseWorkerError(ParseFailure.TIMEOUT)
+        yield
+
+    with monkeypatch.context() as patch:
+        patch.setattr(staging, "parse_received_workbook", stalled)
+        failure = await upload(client, "approved")
+    assert failure.status_code == 503
+    assert failure.json()["error"]["code"] == "parse_timeout"
+    repeated = await upload(client, "approved")
+    assert repeated.status_code == 200
+    assert repeated.json()["status"] == "rejected"
+    assert repeated.json()["issue"]["code"] == "parse_timeout"
+    path = repeated.headers["location"].removesuffix("/preview")
+    history = await client.get(path)
+    assert history.json()["source_row_count"] is None
+    assert history.json()["movement_count"] is None
+    restarted = await upload(client, "approved", path=f"{path}/retry")
+    assert restarted.status_code == 201
+    assert restarted.json()["status"] == "preview"
+
+
+async def test_retry_reuses_one_of_three_slots_until_cleanup(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    client, _ = clients
+    for case in ("approved", "empty_workbook", "future_date"):
+        response = await upload(client, case)
+        assert response.status_code == 201
+    first = await upload(client, "empty_workbook")
+    attempt = first.headers["location"].removesuffix("/preview")
+    restarted = await upload(client, "empty_workbook", path=f"{attempt}/retry")
+    assert restarted.status_code == 201
+    assert restarted.json()["issue"]["code"] == "empty_workbook"
+    again = restarted.headers["location"].removesuffix("/preview")
+    assert (
+        await client.post(f"{again}/abandon", headers=headers(client))
+    ).status_code == 200
+    fourth = workbook_with_shifted_dates(-1)
+    refused = await upload(client, fourth)
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "import_content_limit"
+    assert await import_cleanup.clean_imports_once(
+        create_session_factory(financial_engine),
+        ImportAdmission(),
+        WorkbookStorage(tmp_path / "cleanup"),
+    )
+    assert (await upload(client, fourth)).status_code == 201
+    refused = await upload(client, "empty_workbook", path=f"{again}/retry")
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "import_content_limit"
+
+
+async def test_cleanup_retries_rollback_and_keeps_accepted_and_cancelled_history(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = clients
+    account_id = UUID(await account(client, "Retention"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": account_id}
+        )
+        assert isinstance(owner, UUID)
+        accepted = await book(connection, owner=owner, account=account_id)
+        linked = await linked_book(connection, accepted)
+        cancellation = await cancel(connection, linked)
+        expired = await book(connection, owner=owner, account=account_id, accept=False)
+        discarded = await book(
+            connection, owner=owner, account=account_id, accept=False
+        )
+        await connection.execute(
+            text("UPDATE import_attempts SET status='abandoned' WHERE id=:id"),
+            {"id": discarded.attempt},
+        )
+
+    async def contents(identity: UUID) -> tuple[object, ...]:
+        async with financial_engine.connect() as connection:
+            row = await connection.execute(
+                text("""
+                    SELECT status, content_present, content_purged_at IS NOT NULL,
+                        (SELECT count(*) FROM import_rows WHERE attempt_id=p.id),
+                        (SELECT count(*) FROM import_movements WHERE attempt_id=p.id),
+                        (SELECT count(*) FROM import_account_mappings WHERE attempt_id=p.id)
+                    FROM import_attempts p WHERE p.id=:id
+                """),
+                {"id": identity},
+            )
+            return tuple(row.one())
+
+    accepted_before, linked_before = (
+        await contents(accepted.attempt),
+        await contents(linked.attempt),
+    )
+    path = f"{IMPORTS}/attempts/{linked.attempt}"
+    saved = (await client.get(path)).json()
+    assert saved["cancellation_id"] == str(cancellation)
+    assert saved["accepted_result"]["movements"][0]["decision"] == "link"
+    cleanup_args = (
+        create_session_factory(financial_engine),
+        ImportAdmission(),
+        WorkbookStorage(tmp_path / "cleanup"),
+    )
+    expired_before = await contents(expired.attempt)
+
+    async def fail_one(session: AsyncSession, attempt: ImportAttempt) -> None:
+        await purge_attempt(session, attempt)
+        if attempt.id == expired.attempt:
+            raise DatabaseError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(import_cleanup, "purge_attempt", fail_one)
+        assert not await import_cleanup.clean_imports_once(*cleanup_args)
+    assert await contents(expired.attempt) == expired_before
+    assert await contents(discarded.attempt) == ("abandoned", False, True, 0, 0, 0)
+    assert await import_cleanup.clean_imports_once(*cleanup_args)
+    assert await import_cleanup.clean_imports_once(*cleanup_args)
+    assert await contents(expired.attempt) == ("expired", False, True, 0, 0, 0)
+    assert await contents(accepted.attempt) == accepted_before
+    assert await contents(linked.attempt) == linked_before
+    assert (await client.get(path)).json() == saved
+
+
+async def test_cleanup_purges_a_maximum_size_attempt_in_one_pass(
+    financial_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    async with financial_engine.begin() as connection:
+        staged = await book(
+            connection, ("-1.00", "1.00"), accept=False, transfer_row=True
+        )
+        await connection.execute(
+            text("""
+                WITH rows AS (
+                    INSERT INTO import_rows(id,user_id,attempt_id,sheet_name,row_number)
+                    SELECT gen_random_uuid(),:owner,:attempt,'Переводы',n
+                    FROM generate_series(4,10002) AS n
+                    RETURNING id,user_id,attempt_id
+                )
+                INSERT INTO import_movements(
+                    id,user_id,attempt_id,row_id,mapping_id,side,account_id,amount
+                )
+                SELECT gen_random_uuid(),r.user_id,r.attempt_id,r.id,m.mapping_id,
+                    m.side,m.account_id,m.amount
+                FROM rows r CROSS JOIN import_movements m
+                WHERE m.user_id=:owner AND m.attempt_id=:attempt
+            """),
+            {"owner": staged.owner, "attempt": staged.attempt},
+        )
+    assert await import_cleanup.clean_imports_once(
+        create_session_factory(financial_engine),
+        ImportAdmission(),
+        WorkbookStorage(tmp_path / "cleanup"),
+    )
+    async with financial_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT count(*) FROM import_rows")) == 0
+        assert (
+            await connection.scalar(text("SELECT count(*) FROM import_movements")) == 0
+        )
+        assert await connection.scalar(text("SELECT count(*) FROM import_batches")) == 1
+        assert await connection.scalar(
+            text("SELECT NOT content_present FROM import_attempts WHERE id=:id"),
+            {"id": staged.attempt},
+        )
+
+
+async def test_restart_gates_upload_and_retry_before_reading_body(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, _ = clients
+    response = await upload(client, "empty_workbook")
+    attempt = response.headers["location"].removesuffix("/preview")
+    release = asyncio.Event()
+
+    async def delayed(
+        factory: async_sessionmaker[AsyncSession],
+        admission: ImportAdmission,
+        storage: WorkbookStorage,
+        ready: asyncio.Event,
+    ) -> None:
+        await release.wait()
+        await import_cleanup.run_import_cleanup(factory, admission, storage, ready)
+
+    monkeypatch.setattr("financeiq.main.run_import_cleanup", delayed)
+    app = create_app()
+    app.state.import_storage = WorkbookStorage(tmp_path / "restart")
+
+    async def body() -> AsyncIterator[bytes]:
+        pytest.fail("The upload body was read before startup cleanup.")
+        yield b""
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("192.0.2.1", 12345)),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN},
+            cookies=client.cookies,
+        ) as restarted,
+    ):
+        for path in (IMPORTS, f"{attempt}/retry"):
+            denied = await restarted.post(
+                path, headers=headers(restarted), content=body()
+            )
+            assert denied.status_code == 503
+            assert denied.json()["error"]["code"] == "import_cleanup_pending"
+        assert (await restarted.get("/api/v1/health")).status_code == 200
+        assert (await restarted.get(attempt)).status_code == 200
+        release.set()
+        async with asyncio.timeout(5):
+            await app.state.import_cleanup_ready.wait()
+        assert (
+            await upload(restarted, "empty_workbook", path=f"{attempt}/retry")
+        ).status_code == 201
 
 
 async def account(client: httpx.AsyncClient, name: str) -> str:
@@ -1598,16 +1894,18 @@ async def test_confirm_accepts_all_links_and_rejects_changed_candidate(
         await verify_preview(financial_engine, owner, ready)
 
 
-async def test_confirm_rejects_preview_expired_while_waiting(
-    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+def use_near_expiry(
     financial_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     @asynccontextmanager
     async def near_expiry(
-        content_type: str | None, stream: AsyncIterator[bytes]
+        content_type: str | None,
+        stream: AsyncIterator[bytes],
+        *,
+        storage: WorkbookStorage,
     ) -> AsyncIterator[ReceivedWorkbook]:
-        async with receive_workbook(content_type, stream) as workbook:
+        async with receive_workbook(content_type, stream, storage=storage) as workbook:
             async with financial_engine.connect() as connection:
                 now = await connection.scalar(text("SELECT clock_timestamp()"))
             assert isinstance(now, datetime)
@@ -1616,6 +1914,24 @@ async def test_confirm_rejects_preview_expired_while_waiting(
             )
 
     monkeypatch.setattr(import_router, "receive_workbook", near_expiry)
+
+
+async def wait_for_expiry(connection: AsyncConnection, expires_at: datetime) -> None:
+    await connection.execute(
+        text("""
+            SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+                (CAST(:expiry AS timestamptz) - clock_timestamp()))))
+        """),
+        {"expiry": expires_at},
+    )
+
+
+async def test_confirm_rejects_preview_expired_while_waiting(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    use_near_expiry(financial_engine, monkeypatch)
     client, _ = clients
     target = UUID(await account(client, "Main"))
     path, published, _ = await map_workbook(client, target)
@@ -1639,14 +1955,84 @@ async def test_confirm_rejects_preview_expired_while_waiting(
 
             task = tasks.create_task(expect_expiry())
             await wait_for_confirm_lock(holder, task)
-            await holder.execute(
-                text("""
-                    SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
-                        (CAST(:expiry AS timestamptz) - clock_timestamp()))))
-            """),
-                {"expiry": published.expires_at},
-            )
+            await wait_for_expiry(holder, published.expires_at)
     assert (await client.get(path)).json()["status"] == "expired"
+
+
+@pytest.mark.parametrize("confirm_first", [True, False])
+async def test_confirm_and_cleanup_serialize_at_expiry(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    confirm_first: bool,
+) -> None:
+    use_near_expiry(financial_engine, monkeypatch)
+    client, _ = clients
+    target = UUID(await account(client, "Main"))
+    path, published, _ = await map_workbook(client, target)
+    locked: asyncio.Future[AsyncConnection] = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def pause_with_lock(session: AsyncSession) -> None:
+        locked.set_result(await session.connection())
+        await release.wait()
+
+    async def pause_accept(
+        session: AsyncSession, user_id: UUID, attempt_id: UUID, action_id: UUID
+    ) -> AttemptView:
+        await pause_with_lock(session)
+        return await accept_attempt(session, user_id, attempt_id, action_id)
+
+    async def pause_purge(session: AsyncSession, attempt: ImportAttempt) -> None:
+        await pause_with_lock(session)
+        await purge_attempt(session, attempt)
+
+    async def clean() -> bool:
+        return await import_cleanup.clean_imports_once(
+            create_session_factory(financial_engine),
+            ImportAdmission(),
+            WorkbookStorage(tmp_path / "cleanup"),
+        )
+
+    async def confirm() -> httpx.Response:
+        return await client.post(
+            confirm_url(path), headers=headers(client), json=confirm_payload(published)
+        )
+
+    async with asyncio.TaskGroup() as tasks:
+        try:
+            if confirm_first:
+                monkeypatch.setattr(
+                    confirmation_service, "accept_attempt", pause_accept
+                )
+                confirmation = tasks.create_task(confirm())
+                async with asyncio.timeout(4):
+                    holder = await locked
+                await wait_for_expiry(holder, published.expires_at)
+                cleanup = tasks.create_task(clean())
+                await wait_for_confirm_lock(holder, cleanup)
+            else:
+                monkeypatch.setattr(import_cleanup, "purge_attempt", pause_purge)
+                async with financial_engine.connect() as observer:
+                    await wait_for_expiry(observer, published.expires_at)
+                cleanup = tasks.create_task(clean())
+                async with asyncio.timeout(4):
+                    holder = await locked
+                confirmation = tasks.create_task(confirm())
+                await wait_for_confirm_lock(holder, confirmation)
+        finally:
+            release.set()
+
+    assert cleanup.result()
+    if confirm_first:
+        assert confirmation.result().status_code == 200
+        assert (await client.get(path)).json() == confirmation.result().json()
+    else:
+        assert confirmation.result().status_code == 409
+        assert (await client.get(path)).json()["status"] == "expired"
+        async with financial_engine.connect() as observer:
+            assert await observer.scalar(text("SELECT count(*) FROM transactions")) == 0
 
 
 async def test_import_publishes_and_remaps_without_financial_changes(
@@ -2250,6 +2636,14 @@ async def test_expired_and_cancelled_reuploads_return_saved_state(
     )
     assert denied.status_code == 409
     assert denied.json()["error"]["code"] == "preview_unavailable"
+    cancelled_retry = repeated.headers["location"].removesuffix("/preview") + "/retry"
+    assert (await upload(client, "approved", path=cancelled_retry)).status_code == 409
+    expired_retry = expired.headers["location"].removesuffix("/preview") + "/retry"
+    restarted = await upload(client, "empty_workbook", path=expired_retry)
+    assert restarted.status_code == 201
+    assert restarted.json()["batch_id"] == expired.json()["batch_id"]
+    assert restarted.json()["attempt_id"] != expired.json()["attempt_id"]
+    assert restarted.json()["issue"]["code"] == "empty_workbook"
     assert (await upload(other, "approved")).status_code == 201
 
 

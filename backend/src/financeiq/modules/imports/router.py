@@ -20,7 +20,7 @@ from financeiq.api.errors import (
 )
 from financeiq.api.json_body import json_request_body, read_json_model
 from financeiq.api.origin import SameOriginRoute
-from financeiq.db.session import transaction
+from financeiq.db.session import session_scope, transaction
 from financeiq.modules.auth.dependencies import (
     CSRF_HEADER,
     CurrentSession,
@@ -33,6 +33,7 @@ from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
 from financeiq.modules.imports.preview import (
     AcceptedPreviewDigestMismatch,
     InvalidPreviewMappings,
+    abandon_attempt,
     build_response,
     change_mappings,
     change_match_decisions,
@@ -49,6 +50,7 @@ from financeiq.modules.imports.preview_repository import (
     PreviewConflict,
     PreviewNotFound,
     read_attempt,
+    require_attempt_owner,
 )
 from financeiq.modules.imports.preview_schemas import (
     ConfirmImportRequest,
@@ -67,6 +69,7 @@ from financeiq.modules.imports.upload import (
     ImportAdmission,
     UploadError,
     UploadFailure,
+    WorkbookStorage,
     receive_workbook,
 )
 from financeiq.modules.imports.xlsx_supervisor import ParseFailure, ParseWorkerError
@@ -83,11 +86,42 @@ _HISTORY_ERRORS: dict[int | str, dict[str, Any]] = {
 _HISTORY_RESOURCE_ERRORS = _HISTORY_ERRORS | {404: {"model": ErrorResponse}}
 _CONFLICT_MESSAGES = {
     "import_content_limit": "Достигнут предел трёх книг с неподтверждённым содержимым.",
+    "import_file_mismatch": "Загрузите тот же XLSX. Изменённую книгу загрузите отдельно.",
     "preview_unavailable": "Предварительный просмотр недоступен для этого действия.",
     "stale_preview": "Предварительный просмотр обновился. Получите текущую версию.",
 }
+_WRITE_HEADERS = [
+    {"name": name, "in": "header", "required": True, "schema": {"type": "string"}}
+    for name in ("Origin", CSRF_HEADER)
+]
+_UPLOAD_RESPONSES: dict[int | str, dict[str, Any]] = {
+    200: {"model": Preview},
+    **{
+        status: {"model": ErrorResponse}
+        for status in (400, 401, 403, 408, 409, 413, 415, 422, 429, 503)
+    },
+}
+_WORKBOOK_UPLOAD = {
+    "parameters": _WRITE_HEADERS,
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {"file": {"type": "string", "format": "binary"}},
+                }
+            }
+        },
+    },
+}
 _UPLOAD_ERRORS = {
     UploadFailure.BUSY: (429, "Обработка импорта занята. Повторите запрос позже."),
+    UploadFailure.CLEANUP_PENDING: (
+        503,
+        "Сервер завершает восстановление импортов. Повторите запрос позже.",
+    ),
     UploadFailure.UNSUPPORTED_MEDIA_TYPE: (
         415,
         "Отправьте книгу в multipart/form-data.",
@@ -240,44 +274,79 @@ async def _read_preview_change[Model: BaseModel](
 @router.post(
     "",
     status_code=201,
-    responses={
-        200: {"model": Preview},
-        **{
-            status: {"model": ErrorResponse}
-            for status in (400, 408, 409, 413, 415, 422, 429, 503)
-        },
-    },
-    openapi_extra={
-        "requestBody": {
-            "required": True,
-            "content": {
-                "multipart/form-data": {
-                    "schema": {
-                        "type": "object",
-                        "required": ["file"],
-                        "properties": {"file": {"type": "string", "format": "binary"}},
-                    }
-                }
-            },
-        }
-    },
+    responses=_UPLOAD_RESPONSES,
+    openapi_extra=_WORKBOOK_UPLOAD,
 )
 async def post_import(
     request: Request, response: Response, owner: CurrentWriteSession
 ) -> Preview:
+    return await _receive_import(request, response, owner.user_id)
+
+
+@router.post(
+    "/attempts/{attempt_id}/retry",
+    status_code=201,
+    responses=_UPLOAD_RESPONSES
+    | {
+        404: {"model": ErrorResponse},
+        422: {"model": ErrorResponse | ValidationErrorResponse},
+    },
+    openapi_extra=_WORKBOOK_UPLOAD,
+)
+async def post_import_retry(
+    attempt_id: UUID,
+    request: Request,
+    response: Response,
+    owner: CurrentWriteSession,
+) -> Preview:
+    return await _receive_import(
+        request, response, owner.user_id, retry_attempt_id=attempt_id
+    )
+
+
+@router.post(
+    "/attempts/{attempt_id}/abandon",
+    responses=_HISTORY_RESOURCE_ERRORS
+    | {status: {"model": ErrorResponse} for status in (403, 409)},
+    openapi_extra={"parameters": _WRITE_HEADERS},
+)
+async def post_import_abandon(
+    attempt_id: UUID, owner: CurrentWriteSession, session: DatabaseSession
+) -> Preview:
+    return await abandon_attempt(session, owner.user_id, attempt_id)
+
+
+async def _receive_import(
+    request: Request,
+    response: Response,
+    user_id: UUID,
+    *,
+    retry_attempt_id: UUID | None = None,
+) -> Preview:
     admission: ImportAdmission = request.app.state.import_admission
+    ready: asyncio.Event = request.app.state.import_cleanup_ready
+    if not ready.is_set():
+        raise UploadError(UploadFailure.CLEANUP_PENDING)
+    storage: WorkbookStorage = request.app.state.import_storage
     async_sessions = request.app.state.session_factory
-    with admission.reserve(owner.user_id):
+    if retry_attempt_id is not None:
+        async with (
+            session_scope(async_sessions) as session,
+            transaction(session, read_only_snapshot=True),
+        ):
+            await require_attempt_owner(session, user_id, retry_attempt_id)
+    with admission.reserve(user_id):
         async with receive_workbook(
-            request.headers.get("content-type"), request.stream()
+            request.headers.get("content-type"), request.stream(), storage=storage
         ) as workbook:
             preview, created = await _until_disconnect(
                 request,
                 prepare_workbook(
                     async_sessions,
-                    owner.user_id,
+                    user_id,
                     workbook,
                     deadline=monotonic() + PREVIEW_TIMEOUT_SECONDS,
+                    retry_attempt_id=retry_attempt_id,
                 ),
             )
     response.status_code = 201 if created else 200

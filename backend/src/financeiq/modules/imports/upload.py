@@ -2,15 +2,17 @@
 
 import asyncio
 import logging
+import os
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Iterator
+import stat
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from threading import Lock
 from typing import BinaryIO
 from uuid import UUID
@@ -27,15 +29,20 @@ _MULTIPART_HEADER_MAX_BYTES = 8 * 1024
 _BODY_MAX_BYTES = WORKBOOK_MAX_BYTES + 64 * 1024
 _READ_BLOCK_BYTES = 64 * 1024
 _MAX_ACTIVE_IMPORTS = 2
+_TEMPORARY_PREFIX = "financeiq-import-"
+_TEMPORARY_NAME = re.compile(r"financeiq-import-[a-z0-9_]{8}")
+_WORKBOOK_FILENAME = "workbook.xlsx"
 _BOUNDARY = re.compile(rb"[0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-]")
 
 # The parser can log characters taken from malformed request data.
 _parser_logger = logging.Logger(__name__ + ".multipart")
 _parser_logger.addHandler(logging.NullHandler())
+_logger = logging.getLogger(__name__)
 
 
 class UploadFailure(StrEnum):
     BUSY = "import_busy"
+    CLEANUP_PENDING = "import_cleanup_pending"
     UNSUPPORTED_MEDIA_TYPE = "unsupported_media_type"
     INVALID_MULTIPART = "invalid_multipart"
     EMPTY_FILE = "empty_file"
@@ -67,6 +74,9 @@ class ImportAdmission:
     def __init__(self) -> None:
         self._active_owners: set[UUID] = set()
 
+    def active_owners(self) -> frozenset[UUID]:
+        return frozenset(self._active_owners)
+
     @contextmanager
     def reserve(self, user_id: UUID) -> Iterator[None]:
         if (
@@ -79,6 +89,69 @@ class ImportAdmission:
             yield
         finally:
             self._active_owners.remove(user_id)
+
+
+class WorkbookStorage:
+    """Keep transient workbooks in a stable private root for restart cleanup."""
+
+    def __init__(self, root: Path | None = None) -> None:
+        self._configured_root = root
+        self._active: set[Path] = set()
+
+    def _root(self) -> Path:
+        root = self._configured_root
+        getuid: Callable[[], int] | None = getattr(os, "getuid", None)
+        uid = getuid() if getuid is not None else None
+        if root is None:
+            suffix = f"-{uid}" if uid is not None else ""
+            root = Path(gettempdir()) / f"financeiq-imports{suffix}"
+        root.mkdir(mode=0o700, exist_ok=True)
+        info = root.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or root.is_junction()
+            or (uid is not None and (info.st_uid != uid or info.st_mode & 0o077))
+        ):
+            raise OSError("Temporary import storage is unavailable.")
+        return root
+
+    @contextmanager
+    def temporary_workbook(self) -> Iterator[Path]:
+        try:
+            temporary = TemporaryDirectory(prefix=_TEMPORARY_PREFIX, dir=self._root())
+        except OSError:
+            raise UploadError(UploadFailure.STORAGE_ERROR) from None
+        directory = Path(temporary.name)
+        self._active.add(directory)
+        try:
+            yield directory / _WORKBOOK_FILENAME
+        finally:
+            self._active.remove(directory)
+            try:
+                temporary.cleanup()
+            except OSError:
+                _logger.error("import_cleanup_error")
+
+    def cleanup_orphans(self) -> bool:
+        complete = True
+        for directory in self._root().iterdir():
+            if directory in self._active or not _TEMPORARY_NAME.fullmatch(
+                directory.name
+            ):
+                continue
+            try:
+                if (
+                    not stat.S_ISDIR(directory.lstat().st_mode)
+                    or directory.is_junction()
+                ):
+                    continue
+                (directory / _WORKBOOK_FILENAME).unlink(missing_ok=True)
+                directory.rmdir()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                complete = False
+        return complete
 
 
 def _multipart_boundary(content_type: str | None) -> bytes:
@@ -272,14 +345,19 @@ async def receive_workbook(
     *,
     temp_root: Path | None = None,
     timeout_seconds: float = UPLOAD_TIMEOUT_SECONDS,
+    storage: WorkbookStorage | None = None,
 ) -> AsyncIterator[ReceivedWorkbook]:
     """Receive the workbook after write authorization and while holding admission."""
     boundary = _multipart_boundary(content_type)
+    if storage is not None:
+        with storage.temporary_workbook() as path:
+            yield await _receive_body(path, boundary, body, timeout_seconds)
+        return
     try:
-        temporary = TemporaryDirectory(prefix="financeiq-import-", dir=temp_root)
+        temporary = TemporaryDirectory(prefix=_TEMPORARY_PREFIX, dir=temp_root)
     except OSError:
         raise UploadError(UploadFailure.STORAGE_ERROR) from None
     with temporary as directory:
         yield await _receive_body(
-            Path(directory) / "workbook.xlsx", boundary, body, timeout_seconds
+            Path(directory) / _WORKBOOK_FILENAME, boundary, body, timeout_seconds
         )

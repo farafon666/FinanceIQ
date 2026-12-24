@@ -22,6 +22,7 @@ async def test_cleanup_failure_retries_without_blocking_http_and_stops_before_di
     )
     monkeypatch.setenv("FINANCEIQ_APP_ENV", "development")
     monkeypatch.setattr("financeiq.main.run_auth_cleanup", cleanup.run_auth_cleanup)
+    monkeypatch.setattr("financeiq.main.run_import_cleanup", AsyncMock())
 
     waiting = asyncio.Event()
     hourly_tick = asyncio.Event()
