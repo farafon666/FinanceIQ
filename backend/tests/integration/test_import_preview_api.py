@@ -42,6 +42,7 @@ from tests.support.financial import (
     cancel,
     classify,
     confirmation,
+    linked_book,
 )
 from tests.support.money_manager_xlsx import (
     build_workbook,
@@ -191,6 +192,266 @@ def confirm_payload(published: Preview) -> dict[str, object]:
         "preview_digest": published.preview_digest,
         "confirm_source": True,
     }
+
+
+async def test_import_history_paginates_books_and_isolates_cursors(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, other = clients
+    expected_empty: dict[str, object] = {"items": [], "next_cursor": None}
+    assert (await client.get(IMPORTS)).json() == expected_empty
+    target = UUID(await account(client, "History"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        first = await book(connection, owner=owner, account=target)
+        second = await book(connection, owner=owner, account=target)
+    old_attempt_path = f"{IMPORTS}/attempts/{first.attempt}"
+    before_retry = await client.get(old_attempt_path)
+    assert before_retry.status_code == 200, before_retry.text
+    async with financial_engine.begin() as connection:
+        cancellation = await cancel(connection, first)
+        retry = await book(
+            connection, owner=owner, account=target, batch=first.batch, number=2
+        )
+    async with financial_engine.begin() as connection:
+        empty_batch = uuid4()
+        await connection.execute(
+            text(
+                "INSERT INTO import_batches(id,user_id,source_code,format_code,file_sha256,byte_size) "
+                "VALUES (:id,:owner,'money_manager','money_manager_xlsx_v1',:sha,42)"
+            ),
+            {
+                "id": empty_batch,
+                "owner": owner,
+                "sha": sha256(empty_batch.bytes).digest(),
+            },
+        )
+    first_path = f"{IMPORTS}/batches/{first.batch}/attempts"
+    second_path = f"{IMPORTS}/batches/{second.batch}/attempts"
+    response = await client.get(IMPORTS, params={"limit": 1})
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    page = response.json()
+    assert page["items"] == [
+        {
+            "batch_id": str(empty_batch),
+            "created_at": page["items"][0]["created_at"],
+            "source_code": "money_manager",
+            "format_code": "money_manager_xlsx_v1",
+            "byte_size": 42,
+            "latest_attempt": None,
+        }
+    ]
+    assert page["items"][0]["created_at"].endswith("Z")
+    assert (
+        await client.get(f"{IMPORTS}/batches/{empty_batch}/attempts")
+    ).json() == expected_empty
+    workbook_cursor = page["next_cursor"]
+    response = await client.get(IMPORTS, params={"cursor": workbook_cursor, "limit": 1})
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert len(page["items"]) == 1
+    response = await client.get(
+        IMPORTS, params={"cursor": page["next_cursor"], "limit": 100}
+    )
+    assert response.status_code == 200, response.text
+    last = response.json()
+    assert len(last["items"]) == 1
+    by_batch = {item["batch_id"]: item for item in page["items"] + last["items"]}
+    assert list(by_batch) == [str(key) for key in sorted((first.batch, second.batch))]
+    assert page["items"][0]["created_at"] == last["items"][0]["created_at"]
+    assert last["next_cursor"] is None
+
+    response = await client.get(first_path, params={"limit": 1})
+    assert response.status_code == 200, response.text
+    attempts = response.json()
+    assert attempts["items"] == [by_batch[str(first.batch)]["latest_attempt"]]
+    assert attempts["items"][0]["attempt_id"] == str(retry.attempt)
+    attempt_cursor = attempts["next_cursor"]
+    response = await client.get(
+        first_path, params={"cursor": attempt_cursor, "limit": 100}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["next_cursor"] is None
+    assert [item["attempt_id"] for item in response.json()["items"]] == [
+        str(first.attempt)
+    ]
+    after_retry = await client.get(old_attempt_path)
+    assert after_retry.status_code == 200, after_retry.text
+    assert after_retry.json() == before_retry.json() | {
+        "cancellation_id": str(cancellation)
+    }
+    assert (await other.get(IMPORTS)).json() == expected_empty
+    for path, key in (
+        (first_path, first.batch),
+        (old_attempt_path, first.attempt),
+        (f"{old_attempt_path}/cancellation", first.attempt),
+    ):
+        denied = await other.get(path)
+        missing = await other.get(path.replace(str(key), str(uuid4())))
+        assert denied.status_code == 404
+        assert missing.status_code == 404
+        assert denied.headers["cache-control"] == "no-store"
+        assert denied.json() == missing.json()
+    for response in (
+        await other.get(IMPORTS, params={"cursor": workbook_cursor}),
+        await client.get(IMPORTS, params={"cursor": attempt_cursor}),
+        await client.get(IMPORTS, params={"cursor": ""}),
+        await client.get(first_path, params={"cursor": workbook_cursor}),
+        await client.get(second_path, params={"cursor": attempt_cursor}),
+    ):
+        assert response.status_code == 422
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["error"]["code"] == "invalid_cursor"
+        assert response.json()["error"]["fields"] == [
+            {"location": "query", "path": ["cursor"], "code": "invalid_cursor"}
+        ]
+    for limit in (0, 101):
+        assert (await client.get(IMPORTS, params={"limit": limit})).json()["error"][
+            "code"
+        ] == "validation_error"
+
+
+async def test_import_history_reports_effective_status_and_keeps_cleared_attempts(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = clients
+    for name in ("approved", "missing_sheet"):
+        uploaded = await upload(client, name)
+        assert uploaded.status_code == 201, uploaded.text
+        staged = uploaded.json()
+        result = await client.get(f"{IMPORTS}/attempts/{staged['attempt_id']}")
+        assert result.status_code == 200, result.text
+        data = result.json()
+        assert data["status"] == staged["status"]
+        assert data["accepted_result"] is None
+        assert "preview_digest" not in data
+        assert "summary" not in data
+        if name == "missing_sheet":
+            assert data["status"] == "rejected"
+            assert data["error_code"] == staged["issue"]["code"]
+
+    target = UUID(await account(client, "Cleared history"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        old = await book(connection, owner=owner, account=target, accept=False)
+    processing = uuid4()
+    path = f"{IMPORTS}/attempts/{old.attempt}"
+    before = await client.get(path)
+    assert before.status_code == 200, before.text
+    assert before.json()["status"] == "expired"
+    assert before.json()["source_row_count"] is None
+    async with financial_engine.begin() as connection:
+        await connection.execute(
+            text("UPDATE import_attempts SET status='expired' WHERE id=:id"),
+            {"id": old.attempt},
+        )
+        for table in ("import_movements", "import_rows", "import_account_mappings"):
+            await connection.execute(
+                text(f"DELETE FROM {table} WHERE attempt_id=:id"), {"id": old.attempt}
+            )
+        await connection.execute(
+            text(
+                "UPDATE import_attempts SET content_present=false,content_purged_at=now() WHERE id=:id"
+            ),
+            {"id": old.attempt},
+        )
+        await connection.execute(
+            text(
+                "INSERT INTO import_attempts(id,user_id,batch_id,attempt_number,received_at,expires_at,parser_version) "
+                "VALUES (:id,:owner,:batch,2,now(),now()+interval '24 hours','synthetic_v1')"
+            ),
+            {"id": processing, "owner": owner, "batch": old.batch},
+        )
+    assert (await client.get(path)).json() == before.json()
+    path = f"{IMPORTS}/attempts/{processing}"
+    assert (await client.get(path)).json()["status"] == "processing"
+    async with financial_engine.begin() as connection:
+        await connection.execute(
+            text("UPDATE import_attempts SET status='abandoned' WHERE id=:id"),
+            {"id": processing},
+        )
+    assert (await client.get(path)).json()["status"] == "abandoned"
+
+
+async def test_import_history_reads_saved_confirm_and_cancellations(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Saved results"))
+    path, published, _ = await map_workbook(client, target)
+    response = await client.post(
+        confirm_url(path), json=confirm_payload(published), headers=headers(client)
+    )
+    assert response.status_code == 200, response.text
+    saved = response.json()["accepted_result"]
+    path = path.removesuffix("/preview")
+    response = await client.get(path)
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["accepted_result"] == saved
+    assert detail["status"] == "accepted"
+    assert detail["accepted_at"].endswith("Z")
+    assert detail["cancellation_id"] is None
+    assert (await client.get(f"{path}/cancellation")).status_code == 404
+
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        credit = await book(connection, ("100.00",), owner=owner)
+        all_links = await linked_book(connection, credit)
+        mixed = await book(
+            connection,
+            ("-110.00", "100.00"),
+            account=target,
+            owner=owner,
+            transfer_row=True,
+            linked_incoming=credit,
+        )
+    async with financial_engine.begin() as connection:
+        identifiers = (
+            await cancel(connection, all_links),
+            await cancel(connection, mixed),
+        )
+        await archive_account(connection, mixed)
+    for value, identity, excluded in (
+        (all_links, identifiers[0], []),
+        (mixed, identifiers[1], [str(mixed.facts[0])]),
+    ):
+        path = f"{IMPORTS}/attempts/{value.attempt}"
+        response = await client.get(path)
+        assert response.status_code == 200, response.text
+        accepted = response.json()
+        assert accepted["status"] == "accepted"
+        assert accepted["cancellation_id"] == str(identity)
+        assert (
+            accepted["accepted_result"]
+            == (await client.get(f"{path}/preview")).json()["accepted_result"]
+        )
+        response = await client.get(f"{path}/cancellation")
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        cancelled = response.json()
+        assert cancelled["status"] == "cancelled"
+        assert cancelled["attempt_id"] == str(value.attempt)
+        assert cancelled["batch_id"] == str(value.batch)
+        assert cancelled["cancellation_id"] == str(identity)
+        assert cancelled["reason"] == "Synthetic correction"
+        assert cancelled["cancelled_at"].endswith("Z")
+        assert cancelled["result"]["excluded_ids"] == excluded
+        assert cancelled["result"]["preserved_link_ids"] == [str(credit.facts[0])]
+        assert "accepted_plan" not in cancelled
 
 
 async def test_confirm_replays_saved_result_after_response_is_lost(

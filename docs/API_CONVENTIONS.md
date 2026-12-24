@@ -409,3 +409,20 @@ Preview возвращает `id`, `revision`, `account_id`, `occurred_on`, `amo
 Повтор принятого Confirm определяется по `attempt_id` и сохранённому `preview_digest`. `expected_preview_version` сверяется с текущей версией плана при новом подтверждении. Принятый результат содержит `inserted_count`, `linked_count`, `source_row_count`, `movement_count`, `movements`, `classifications`, `transfer_links` и `refunds`. Повтор возвращает исходные значения и `cancellation_id`, если книгу отменили. После потери ответа можно прочитать ту же попытку через `GET …/preview` или повторить исходный POST. Для POST действует лимит параллельной обработки с `429 import_busy`.
 
 Повтор действующей загрузки возвращает существующую попытку с сохранёнными решениями без продления срока. Восстановление после отказа или истечения срока предусмотрено задачей 7.12. [Контракт импорта](IMPORT_ERRORS.md) · [Лимиты](IMPORT_LIMITS.md)
+
+## 10. История импортов
+
+Маршруты чтения требуют действующую сессию владельца и возвращают `Cache-Control: no-store`, в том числе при ошибках.
+
+| Маршрут | Ответ `200` |
+| --- | --- |
+| `GET /api/v1/imports` | Страница книг с `batch_id`, `created_at`, `source_code`, `format_code`, `byte_size` и `latest_attempt`. Последняя попытка определяется по наибольшему `attempt_number`. У книги без попыток `latest_attempt: null`. |
+| `GET /api/v1/imports/batches/{batch_id}/attempts` | Страница сводок всех попыток книги, включая истёкшие, очищенные и принятые с последующей отменой. |
+| `GET /api/v1/imports/attempts/{attempt_id}` | Сводка и полный сохранённый `accepted_result`. Результат принятия сохраняется после отмены и позднейших изменений операций. Для непринятой попытки `accepted_result: null`. |
+| `GET /api/v1/imports/attempts/{attempt_id}/cancellation` | `batch_id`, `attempt_id`, `cancellation_id`, `status: "cancelled"`, `cancelled_at`, `reason` и полный сохранённый `result`, включая `excluded_ids` и `preserved_link_ids`. При отмене книги только с `link` список `excluded_ids` пуст. |
+
+Сводка попытки содержит `batch_id`, `attempt_id`, `attempt_number`, `status`, `received_at`, `expires_at`, `source_row_count`, `movement_count`, `error_code`, `accepted_at` и `cancellation_id`. Отсутствующие значения передаются как `null`. Временные отметки передаются в UTC. Статус совпадает с preview. Как только истечёт срок, `processing`, `preview` и `rejected` отображаются как `expired`, даже если содержимое ещё не очищено. Принятая попытка сохраняет статус `accepted`, а при отмене у неё появляется `cancellation_id`. Для подробностей действующего предварительного плана используется `GET …/preview`.
+
+Оба списка используют `limit`, `cursor` и страницу `{items, next_cursor}` по §2. Книги идут в порядке `created_at DESC, id ASC`, попытки — `attempt_number DESC`. Курсор привязан к владельцу, списку, порядку и родительской книге для списка попыток. Размер страницы можно изменить при продолжении. Детальные ответы выдаются целиком.
+
+Без сессии возвращается `401 authentication_required`. Чужие и отсутствующие книги и попытки дают одинаковый `404 not_found`. Для собственной попытки без сохранённой отмены маршрут отмены также возвращает `404 not_found`. Неприменимый, пустой или некорректный курсор даёт `422 invalid_cursor`. Неверный UUID или размер страницы даёт `422 validation_error`. [Жизненный цикл импорта](FACT_LIFECYCLE.md#7-история-решений-и-последствия-для-схемы)

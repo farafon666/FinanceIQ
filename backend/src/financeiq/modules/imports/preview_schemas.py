@@ -14,13 +14,10 @@ from pydantic import (
 )
 
 from financeiq.api.scalars import MoneyAmount
+from financeiq.modules.imports.attempt_status import PreviewStatus
 from financeiq.modules.imports.limits import WORKBOOK_MAX_MOVEMENTS
 from financeiq.modules.imports.xlsx_types import ParserIssue, SheetName
 from financeiq.shared.financial_evidence import TransactionKind
-
-type PreviewStatus = Literal[
-    "processing", "preview", "rejected", "expired", "abandoned", "accepted"
-]
 
 
 class MappingChoice(BaseModel):

@@ -276,6 +276,12 @@ class ComposeIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(accepted.status_code, 200, accepted.text[:1000])
         self.assertEqual(accepted.json()["accepted_result"]["inserted_count"], 20_000)
+        history = client.get(path.removesuffix("/preview"), timeout=30)
+        self.assertEqual(history.status_code, 200, history.text[:1000])
+        self.assertTrue(
+            history.json()["accepted_result"] == accepted.json()["accepted_result"]
+        )
+        self.assertEqual(len(history.json()["accepted_result"]["movements"]), 20_000)
         self.assertEqual(self.sql("SELECT count(*) FROM transactions"), "20000")
 
     def test_lifecycle_readiness_persistence_and_migration_failure(self) -> None:

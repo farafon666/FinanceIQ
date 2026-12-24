@@ -1,4 +1,4 @@
-"""Private HTTP entry points for Money Manager import preview."""
+"""Private HTTP entry points for Money Manager imports."""
 
 import asyncio
 from collections.abc import Callable, Coroutine
@@ -26,6 +26,7 @@ from financeiq.modules.auth.dependencies import (
     CurrentSession,
     CurrentWriteSession,
 )
+from financeiq.modules.imports import history
 from financeiq.modules.imports.confirm import confirm_import
 from financeiq.modules.imports.financial_decisions import InvalidFinancialDecision
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
@@ -74,6 +75,12 @@ IMPORTS_PREFIX = "/imports"
 _PREVIEW = "/attempts/{attempt_id}/preview"
 _LIMIT = Annotated[int, Query(ge=1, le=100)]
 _GROUP_ID = Annotated[int, Path(ge=1)]
+_HISTORY_ERRORS: dict[int | str, dict[str, Any]] = {
+    401: {"model": ErrorResponse},
+    422: {"model": ValidationErrorResponse},
+    500: {"model": ErrorResponse},
+}
+_HISTORY_RESOURCE_ERRORS = _HISTORY_ERRORS | {404: {"model": ErrorResponse}}
 _CONFLICT_MESSAGES = {
     "import_content_limit": "Достигнут предел трёх книг с неподтверждённым содержимым.",
     "preview_unavailable": "Предварительный просмотр недоступен для этого действия.",
@@ -143,7 +150,7 @@ class _ImportsRoute(SameOriginRoute):
         async def handle(request: Request) -> Response:
             try:
                 return await route(request)
-            except PreviewNotFound:
+            except PreviewNotFound, history.ImportHistoryNotFound:
                 raise HTTPException(status_code=404) from None
             except AcceptedPreviewDigestMismatch as error:
                 raise RequestConflict(
@@ -286,6 +293,41 @@ async def get_import_preview(
 ) -> Preview:
     async with transaction(session, read_only_snapshot=True):
         return build_response(await read_attempt(session, owner.user_id, attempt_id))
+
+
+@router.get("", responses=_HISTORY_ERRORS)
+async def get_import_batches(
+    owner: CurrentSession,
+    session: DatabaseSession,
+    limit: _LIMIT = 50,
+    cursor: str | None = None,
+) -> history.ImportBatchPage:
+    return await history.list_batches(session, owner.user_id, cursor, limit)
+
+
+@router.get("/batches/{batch_id}/attempts", responses=_HISTORY_RESOURCE_ERRORS)
+async def get_import_attempts(
+    batch_id: UUID,
+    owner: CurrentSession,
+    session: DatabaseSession,
+    limit: _LIMIT = 50,
+    cursor: str | None = None,
+) -> history.ImportAttemptPage:
+    return await history.list_attempts(session, owner.user_id, batch_id, cursor, limit)
+
+
+@router.get("/attempts/{attempt_id}", responses=_HISTORY_RESOURCE_ERRORS)
+async def get_import_attempt(
+    attempt_id: UUID, owner: CurrentSession, session: DatabaseSession
+) -> history.ImportAttemptDetail:
+    return await history.read_attempt(session, owner.user_id, attempt_id)
+
+
+@router.get("/attempts/{attempt_id}/cancellation", responses=_HISTORY_RESOURCE_ERRORS)
+async def get_import_cancellation(
+    attempt_id: UUID, owner: CurrentSession, session: DatabaseSession
+) -> history.ImportCancellationDetail:
+    return await history.read_cancellation(session, owner.user_id, attempt_id)
 
 
 @router.post(

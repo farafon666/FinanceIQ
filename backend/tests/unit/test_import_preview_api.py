@@ -2,8 +2,72 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from financeiq.main import create_app
+
+
+@pytest.mark.asyncio
+async def test_import_history_requires_session_and_documents_its_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FINANCEIQ_APP_ENV", "test")
+    monkeypatch.setenv("FINANCEIQ_PUBLIC_ORIGIN", "https://test")
+    monkeypatch.setenv(
+        "FINANCEIQ_DATABASE_URL",
+        "postgresql+asyncpg://synthetic:synthetic@127.0.0.1/financeiq",
+    )
+    app = create_app()
+    app.state.session_factory = async_sessionmaker()
+    routes = {
+        "/api/v1/imports": ("ImportBatchPage", False, True),
+        "/api/v1/imports/batches/{batch_id}/attempts": (
+            "ImportAttemptPage",
+            True,
+            True,
+        ),
+        "/api/v1/imports/attempts/{attempt_id}": ("ImportAttemptDetail", True, False),
+        "/api/v1/imports/attempts/{attempt_id}/cancellation": (
+            "ImportCancellationDetail",
+            True,
+            False,
+        ),
+    }
+    key = "ac2faa1a-2547-4883-ad35-d4d8c57595cb"
+    schema = app.openapi()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://test"
+    ) as client:
+        for path, (model, has_resource, paginated) in routes.items():
+            response = await client.get(path.format(batch_id=key, attempt_id=key))
+            assert response.status_code == 401, path
+            assert response.json()["error"]["code"] == "authentication_required"
+            assert response.headers["cache-control"] == "no-store"
+            operation = schema["paths"][path]["get"]
+            query = {
+                parameter["name"]: parameter["schema"]
+                for parameter in operation.get("parameters", [])
+                if parameter["in"] == "query"
+            }
+            assert set(query) == ({"limit", "cursor"} if paginated else set())
+            if paginated:
+                assert query["limit"]["minimum"] == 1
+                assert query["limit"]["maximum"] == 100
+                assert query["limit"]["default"] == 50
+            responses = operation["responses"]
+            expected = {
+                "200": model,
+                "401": "ErrorResponse",
+                "500": "ErrorResponse",
+                "422": "ValidationErrorResponse",
+            }
+            if has_resource:
+                expected["404"] = "ErrorResponse"
+            for status, response_model in expected.items():
+                assert (
+                    responses[status]["content"]["application/json"]["schema"]["$ref"]
+                    == f"#/components/schemas/{response_model}"
+                )
 
 
 @pytest.mark.asyncio

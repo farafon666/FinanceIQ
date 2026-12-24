@@ -20,6 +20,7 @@ from financeiq.db.session import session_scope, transaction
 from financeiq.modules.accounts.queries import active_rub_account_ids
 from financeiq.modules.categories.domain import MatchingRule
 from financeiq.modules.categories.rule_service import load_matching_rules
+from financeiq.modules.imports.attempt_status import effective_attempt_status
 from financeiq.modules.imports.deadline import (
     limit_preview_database_wait,
     remaining_preview_time,
@@ -75,7 +76,6 @@ from financeiq.modules.imports.preview_schemas import (
     MatchDecisionsRequest,
     MovementProposal,
     Preview,
-    PreviewStatus,
     PreviewSummary,
 )
 from financeiq.modules.imports.staging import stage_workbook
@@ -179,7 +179,7 @@ def build_response(view: AttemptView) -> Preview:
     response = Preview(
         batch_id=record.batch_id,
         attempt_id=record.id,
-        status=cast("PreviewStatus", record.status),
+        status=effective_attempt_status(record.status, expired=view.expired),
         expires_at=record.expires_at,
     )
     if record.status == "accepted":
@@ -191,8 +191,7 @@ def build_response(view: AttemptView) -> Preview:
             reason="Работа с импортом прекращена.",
             action=_REUPLOAD,
         )
-    elif view.expired or record.status == "expired":
-        response.status = "expired"
+    elif response.status == "expired":
         response.issue = Diagnostic(
             code="preview_expired",
             reason="Срок предварительного просмотра истёк.",
