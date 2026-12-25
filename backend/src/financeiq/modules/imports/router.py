@@ -296,6 +296,10 @@ async def post_import(
 @router.post(
     "/attempts/{attempt_id}/retry",
     status_code=201,
+    description=(
+        "Принимает тот же XLSX для нового разбора, в том числе после отмены "
+        "принятого результата. Повтор возвращает уже созданную следующую попытку."
+    ),
     responses=_UPLOAD_RESPONSES
     | {
         404: {"model": ErrorResponse},

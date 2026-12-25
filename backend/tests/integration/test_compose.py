@@ -311,6 +311,23 @@ class ComposeIntegrationTests(unittest.TestCase):
         )
 
     def check_import_recovery_after_backend_kill(self) -> None:
+        orphan_name = self.compose(
+            "exec",
+            "-T",
+            "backend",
+            "python",
+            "-c",
+            "import os\n"
+            "from financeiq.modules.imports.upload import WorkbookStorage\n"
+            "with WorkbookStorage().temporary_workbook() as path:\n"
+            "    path.write_bytes(b'synthetic workbook residue')\n"
+            "    print(path, flush=True)\n"
+            "    os._exit(0)\n",
+        ).stdout.strip()
+        self.compose("exec", "-T", "backend", "test", "-f", orphan_name)
+        self.compose("kill", "-s", "SIGKILL", "backend")
+
+        # Seed the recovery state while periodic cleanup is stopped.
         interrupted, expired = uuid4(), uuid4()
         self.sql(f"""
             WITH anchor AS (SELECT statement_timestamp() AS ts),
@@ -337,21 +354,6 @@ class ComposeIntegrationTests(unittest.TestCase):
             SELECT gen_random_uuid(),user_id,id,'Расходы',3,'{{}}'::jsonb
             FROM import_attempts WHERE id IN ('{interrupted}','{expired}')
         """)
-        orphan_name = self.compose(
-            "exec",
-            "-T",
-            "backend",
-            "python",
-            "-c",
-            "import os\n"
-            "from financeiq.modules.imports.upload import WorkbookStorage\n"
-            "with WorkbookStorage().temporary_workbook() as path:\n"
-            "    path.write_bytes(b'synthetic workbook residue')\n"
-            "    print(path, flush=True)\n"
-            "    os._exit(0)\n",
-        ).stdout.strip()
-        self.compose("exec", "-T", "backend", "test", "-f", orphan_name)
-        self.compose("kill", "-s", "SIGKILL", "backend")
         self.compose("start", "backend")
         self.wait_health("backend", "healthy")
 

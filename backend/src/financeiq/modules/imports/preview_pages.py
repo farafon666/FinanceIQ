@@ -21,6 +21,7 @@ from financeiq.modules.imports.preview_repository import (
     read_observations,
 )
 from financeiq.modules.imports.preview_schemas import (
+    Diagnostic,
     MappingItem,
     MatchCandidate,
     MatchObservation,
@@ -175,17 +176,18 @@ async def preview_candidates(
             if page
             else ()
         )
-        items = [
-            MatchCandidate.model_validate(
-                item
-                | {
-                    "match": "cancelled"
-                    if item["cancellation_id"]
-                    else ("exact" if matched else "similar"),
-                }
-            )
-            for item, matched in zip(page, exact_matches, strict=True)
-        ]
+        items = []
+        for item, matched in zip(page, exact_matches, strict=True):
+            if item["cancellation_id"] is not None:
+                item["match"] = "cancelled"
+                item["warning"] = Diagnostic(
+                    code="cancelled_match",
+                    reason="Совпавшая операция исключена из учёта при отмене импорта.",
+                    action="Чтобы учесть движение заново, явно выберите добавление.",
+                )
+            else:
+                item["match"] = "exact" if matched else "similar"
+            items.append(MatchCandidate.model_validate(item))
         return PreviewPage(
             items=items,
             preview_version=preview.preview_version,

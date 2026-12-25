@@ -182,7 +182,7 @@ async def _retry_workbook(
         session, user_id, attempt_id, include_accepted_result=False
     )
     previous = view.record
-    if previous.status == "accepted":
+    if previous.status == "accepted" and view.cancellation_id is None:
         raise PreviewConflict("preview_unavailable")
     if view.workbook_sha != workbook.file_sha256:
         raise PreviewConflict("import_file_mismatch")
@@ -207,11 +207,12 @@ async def _retry_workbook(
         session, user_id, except_batch_id=previous.batch_id
     ):
         raise PreviewConflict("import_content_limit")
-    if previous.status not in ("expired", "abandoned"):
-        if previous.status == "processing" and not view.expired:
-            previous.error_code = INTERRUPTED_ERROR_CODE
-        previous.status = "expired" if view.expired else "abandoned"
-    await purge_attempt(session, previous)
+    if previous.status != "accepted":
+        if previous.status not in ("expired", "abandoned"):
+            if previous.status == "processing" and not view.expired:
+                previous.error_code = INTERRUPTED_ERROR_CODE
+            previous.status = "expired" if view.expired else "abandoned"
+        await purge_attempt(session, previous)
     return (
         _new_attempt(
             session, user_id, workbook, previous.batch_id, previous.attempt_number + 1

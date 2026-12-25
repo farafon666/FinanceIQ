@@ -282,6 +282,7 @@ class MatchCandidate(BaseModel):
     match: Literal["exact", "similar", "cancelled"]
     cancellation_id: UUID | None
     observation_count: int
+    warning: Diagnostic | None = None
 
 
 class MatchObservation(BaseModel):

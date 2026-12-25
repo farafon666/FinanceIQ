@@ -7,6 +7,28 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from financeiq.main import create_app
 
 
+def test_openapi_documents_retry_and_cancelled_match_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FINANCEIQ_APP_ENV", "test")
+    monkeypatch.setenv("FINANCEIQ_PUBLIC_ORIGIN", "https://test")
+    monkeypatch.setenv(
+        "FINANCEIQ_DATABASE_URL",
+        "postgresql+asyncpg://synthetic:synthetic@127.0.0.1/financeiq",
+    )
+    schema = create_app().openapi()
+    retry = schema["paths"]["/api/v1/imports/attempts/{attempt_id}/retry"]["post"]
+    assert "после отмены" in retry["description"]
+    upload = retry["requestBody"]["content"]["multipart/form-data"]["schema"]
+    assert upload["required"] == ["file"]
+    assert {"200", "201", "404", "409", "429"} <= retry["responses"].keys()
+    candidate = schema["components"]["schemas"]["MatchCandidate"]
+    assert candidate["properties"]["warning"]["anyOf"] == [
+        {"$ref": "#/components/schemas/Diagnostic"},
+        {"type": "null"},
+    ]
+
+
 @pytest.mark.asyncio
 async def test_import_history_requires_session_and_documents_its_contract(
     monkeypatch: pytest.MonkeyPatch,

@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -52,7 +52,11 @@ from financeiq.modules.imports.upload import (
 )
 from financeiq.modules.imports.xlsx_parser import parse_workbook
 from financeiq.modules.imports.xlsx_supervisor import ParseFailure, ParseWorkerError
-from financeiq.modules.imports.xlsx_types import WorkbookEvent
+from financeiq.modules.imports.xlsx_types import (
+    ParserIssue,
+    WorkbookEvent,
+    WorkbookSummary,
+)
 from financeiq.modules.transactions.service import exclude_imported_facts
 from tests.support.financial import (
     archive_account,
@@ -466,6 +470,12 @@ async def map_workbook(
 ) -> tuple[str, Preview, list[dict[str, str]]]:
     response = await upload(client, case)
     assert response.status_code == 201, response.text
+    return await map_uploaded_workbook(client, target, response)
+
+
+async def map_uploaded_workbook(
+    client: httpx.AsyncClient, target: UUID, response: httpx.Response
+) -> tuple[str, Preview, list[dict[str, str]]]:
     path = response.headers["location"]
     mappings = [
         {"mapping_id": item["mapping_id"], "account_id": str(target)}
@@ -764,6 +774,233 @@ def cancellation_payload(plan: dict[str, object]) -> dict[str, object]:
     }
 
 
+async def test_reimport_correction_keeps_old_commands_bound_to_their_attempt(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, other = clients
+    account_a = UUID(await account(client, "Original mapping"))
+    account_b = UUID(await account(client, "Corrected mapping"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": account_a}
+        )
+        source = await book(connection, owner=owner, account=account_a, accept=False)
+        target = replace(source, account=account_b)
+        history_a = await confirmation(connection, source, end="2026-12-01")
+        history_b = await confirmation(connection, target, end="2026-12-01")
+
+    path, reviewed, old_mappings = await map_workbook(client, account_a)
+    attempt_url = path.removesuffix("/preview")
+    retry_url = attempt_url + "/retry"
+    cancel_url = attempt_url + "/cancellation"
+    rows = (await client.get(path + "/rows")).json()["items"]
+    movement = next(row["movements"][0] for row in rows if row["sheet"] == "Расходы")
+    decision = await client.patch(
+        path + "/decisions",
+        headers=headers(client),
+        json={
+            "expected_preview_version": reviewed.preview_version,
+            "financial_decisions": [
+                {
+                    "movement_id": movement["movement_id"],
+                    "selection": {"kind": "transfer", "own_accounts": True},
+                },
+            ],
+        },
+    )
+    assert decision.status_code == 200, decision.text
+    reviewed = Preview.model_validate(decision.json())
+    old_confirm = confirm_payload(reviewed)
+    accepted = await client.post(
+        confirm_url(path), headers=headers(client), json=old_confirm
+    )
+    assert accepted.status_code == 200, accepted.text
+    original = accepted.json()
+    assert len(original["accepted_result"]["transfer_links"]) == 1
+    original_fact = original["accepted_result"]["movements"][0]["transaction_id"]
+    transaction_url = f"/api/v1/transactions/{original_fact}"
+    assert (
+        await client.post("/api/v1/transactions", headers=headers(client), json={})
+    ).status_code == 405
+    assert (
+        await client.patch(
+            transaction_url, headers=headers(client), json={"amount": "1.00"}
+        )
+    ).status_code == 405
+    assert (
+        await client.delete(transaction_url, headers=headers(client))
+    ).status_code == 405
+    refused = await upload(client, "approved", path=retry_url)
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "preview_unavailable"
+
+    old_cancel = cancellation_payload(
+        (await client.get(cancel_url + "/preview")).json()
+    )
+    cancelled = await client.post(cancel_url, headers=headers(client), json=old_cancel)
+    assert cancelled.status_code == 200, cancelled.text
+    old_result = original | {"cancellation_id": cancelled.json()["cancellation_id"]}
+    assert (await client.get(transaction_url)).status_code == 404
+    assert (await upload(client, "approved")).json() == old_result
+    mismatch = await upload(client, "styled_empty_cell", path=retry_url)
+    assert mismatch.status_code == 409
+    assert mismatch.json()["error"]["code"] == "import_file_mismatch"
+    forbidden = await upload(other, "approved", path=retry_url)
+    missing = await upload(
+        other, "approved", path=f"{IMPORTS}/attempts/{uuid4()}/retry"
+    )
+    assert forbidden.status_code == missing.status_code == 404
+    assert forbidden.json() == missing.json()
+
+    retried = await upload(client, "approved", path=retry_url)
+    assert retried.status_code == 201, retried.text
+    fresh = Preview.model_validate(retried.json())
+    assert fresh.batch_id == reviewed.batch_id
+    assert fresh.attempt_id != reviewed.attempt_id
+    assert fresh.expires_at > reviewed.expires_at
+    new_path = retried.headers["location"]
+    mappings = (await client.get(new_path + "/mappings")).json()["items"]
+    assert len(mappings) == len(old_mappings)
+    assert all(item["account_id"] is None for item in mappings)
+    assert {item["mapping_id"] for item in mappings}.isdisjoint(
+        item["mapping_id"] for item in old_mappings
+    )
+    assert (await upload(client, "approved")).json() == old_result
+
+    _, mapped, _ = await map_uploaded_workbook(client, account_b, retried)
+    new_confirm = confirm_payload(mapped)
+    new_cancel_url = new_path.removesuffix("/preview") + "/cancellation"
+    assert new_confirm["preview_digest"] != old_confirm["preview_digest"]
+    for url, payload, expected in (
+        (confirm_url(path), old_confirm, old_result),
+        (cancel_url, old_cancel, cancelled.json()),
+    ):
+        assert (
+            await client.post(url, headers=headers(client), json=payload)
+        ).json() == expected
+    stale = await client.post(
+        confirm_url(new_path),
+        headers=headers(client),
+        json=new_confirm | {"preview_digest": old_confirm["preview_digest"]},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "stale_preview"
+    assert (await client.get(new_path)).json() == mapped.model_dump(mode="json")
+
+    async def fail_final_write(
+        session: AsyncSession, user_id: UUID, attempt_id: UUID, action_id: UUID
+    ) -> AttemptView:
+        result = await accept_attempt(session, user_id, attempt_id, action_id)
+        await session.execute(text("SELECT 1 / 0"))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(confirmation_service, "accept_attempt", fail_final_write)
+        failed = await client.post(
+            confirm_url(new_path), headers=headers(client), json=new_confirm
+        )
+    assert failed.status_code == 500, failed.text
+    assert (await client.get(new_path)).json() == mapped.model_dump(mode="json")
+    async with financial_engine.connect() as connection:
+        assert (
+            await connection.scalar(
+                text("SELECT count(*) FROM transactions WHERE cancelled_by_id IS NULL")
+            )
+            == 0
+        )
+    history_a_url = f"/api/v1/accounts/{account_a}/history-confirmations/{history_a}"
+    history_b_url = f"/api/v1/accounts/{account_b}/history-confirmations/{history_b}"
+    coverage_a = (await client.get(history_a_url)).json()
+    assert coverage_a["revocation_reason"] == "facts_added"
+    assert (await client.get(history_b_url)).json()["revocation_reason"] is None
+
+    accepted = await client.post(
+        confirm_url(new_path), headers=headers(client), json=new_confirm
+    )
+    assert accepted.status_code == 200, accepted.text
+    new_result = accepted.json()
+    assert new_result["accepted_result"]["transfer_links"] == []
+    stale = await client.post(new_cancel_url, headers=headers(client), json=old_cancel)
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "stale_preview"
+    for url, payload, expected in (
+        (confirm_url(path), old_confirm, old_result),
+        (cancel_url, old_cancel, cancelled.json()),
+    ):
+        assert (
+            await client.post(url, headers=headers(client), json=payload)
+        ).json() == expected
+    again = await upload(client, "approved", path=retry_url)
+    assert again.status_code == 200, again.text
+    assert again.headers["location"] == new_path
+    assert again.json() == new_result == (await upload(client, "approved")).json()
+    assert (await client.get(history_a_url)).json() == coverage_a
+    assert (await client.get(history_b_url)).json()[
+        "revocation_reason"
+    ] == "facts_added"
+
+    async with financial_engine.begin() as connection:
+        expired = await book(connection, owner=owner, account=account_b, accept=False)
+    app = create_app()
+    app.state.import_storage = WorkbookStorage(tmp_path / "restart")
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("192.0.2.1", 12345)),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN},
+            cookies=client.cookies,
+        ) as restarted,
+    ):
+        async with asyncio.timeout(5):
+            await app.state.import_cleanup_ready.wait()
+        assert (await restarted.get(path)).json() == old_result
+        assert (await restarted.get(cancel_url)).json() == cancelled.json()
+        replay = await upload(restarted, "approved", path=retry_url)
+        assert replay.status_code == 200 and replay.json() == new_result
+        stale = await restarted.post(
+            new_cancel_url, headers=headers(restarted), json=old_cancel
+        )
+        assert stale.status_code == 409
+    old_ids = set(cancelled.json()["result"]["excluded_ids"])
+    new_ids = {
+        item["transaction_id"] for item in new_result["accepted_result"]["movements"]
+    }
+    assert old_ids.isdisjoint(new_ids)
+    async with financial_engine.connect() as connection:
+        facts = (
+            (
+                await connection.execute(
+                    text("SELECT id, account_id, cancelled_by_id FROM transactions")
+                )
+            )
+            .tuples()
+            .all()
+        )
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT content_purged_at IS NOT NULL FROM import_attempts WHERE id=:id"
+                ),
+                {"id": expired.attempt},
+            )
+            is True
+        )
+    assert {
+        str(identity)
+        for identity, account_id, marker in facts
+        if account_id == account_a and marker
+    } == old_ids
+    assert {
+        str(identity)
+        for identity, account_id, marker in facts
+        if account_id == account_b and marker is None
+    } == new_ids
+
+
 @pytest.mark.parametrize("mode", ["insert", "mixed", "link"])
 async def test_cancel_book_through_api(
     clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
@@ -973,6 +1210,35 @@ async def test_cancellation_preview_identifies_live_dependencies(
     assert denied.status_code == 409, denied.text
     assert denied.json()["error"]["code"] == "cancellation_blocked"
     assert (await client.get(url)).status_code == 404
+    if dependency == "confirm_transfer":
+        transaction_url = f"/api/v1/transactions/{value.facts[0]}"
+        transfer_url = transaction_url + "/transfer-change"
+        unlink = {"operation": "unlink"}
+        planned = await client.post(
+            transfer_url + "/preview", headers=headers(client), json=unlink
+        )
+        assert planned.status_code == 200, planned.text
+        ended = await client.post(
+            transfer_url,
+            headers=headers(client),
+            json=unlink
+            | {
+                "request_id": str(uuid4()),
+                "preview_digest": planned.json()["preview_digest"],
+            },
+        )
+        assert ended.status_code == 200, ended.text
+        ready = (await client.get(url + "/preview")).json()
+        assert ready["can_cancel"] is True
+        cancelled = await client.post(
+            url, json=cancellation_payload(ready), headers=headers(client)
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["result"]["excluded_ids"] == []
+        assert (await client.get(transaction_url)).json()["kind"] == "unclassified"
+        assert (await client.get(f"/api/v1/transactions/{other.facts[0]}")).json()[
+            "kind"
+        ] == "unclassified"
     if dependency == "link":
         dependent_url = f"{IMPORTS}/attempts/{dependent.attempt}/cancellation"
         dependent_plan = (await client.get(dependent_url + "/preview")).json()
@@ -1137,23 +1403,39 @@ async def test_cancellation_rolls_back_at_commit_then_replays_after_lost_respons
             == 2
         )
 
+    lost = False
+
     async def lose_response(response: httpx.Response) -> None:
+        nonlocal lost
         assert response.status_code == 200, response.text
-        raise httpx.ReadError(
-            "Cancellation response was lost", request=response.request
-        )
+        if not lost:
+            lost = True
+            raise httpx.ReadError(
+                "Cancellation response was lost", request=response.request
+            )
 
     client.event_hooks["response"].append(lose_response)
     try:
-        with pytest.raises(httpx.ReadError, match="Cancellation response was lost"):
-            await client.post(url, json=payload, headers=headers(client))
+        replies = await asyncio.gather(
+            client.post(url, json=payload, headers=headers(client)),
+            client.post(url, json=payload, headers=headers(client)),
+            return_exceptions=True,
+        )
     finally:
         client.event_hooks["response"].remove(lose_response)
     saved = (await client.get(url)).json()
+    (failure,) = [reply for reply in replies if isinstance(reply, BaseException)]
+    (success,) = [reply for reply in replies if isinstance(reply, httpx.Response)]
+    assert isinstance(failure, httpx.ReadError)
+    assert success.json() == saved
     assert (
         await client.post(url, json=payload, headers=headers(client))
     ).json() == saved
     async with financial_engine.connect() as connection:
+        assert (
+            await connection.scalar(text("SELECT count(*) FROM import_cancellations"))
+            == 1
+        )
         assert (
             await connection.scalar(
                 text("SELECT facts_version FROM accounts WHERE id=:id"), {"id": target}
@@ -1470,6 +1752,12 @@ async def test_confirm_replays_expired_history_after_archive_and_cancellation(
     async with financial_engine.begin() as connection:
         await classify(connection, prior, prior.facts[0])
         await archive_account(connection, prior)
+    account_url = f"/api/v1/accounts/{target}"
+    balance = (await client.get(account_url + "/balance/2026-10-01")).json()
+    assert balance["status"] == "unknown" and balance["reason"] == "no_anchor"
+    assert (
+        await client.delete(account_url, headers=headers(client))
+    ).status_code == 405
     payload = {
         "expected_preview_version": version + 1,
         "preview_digest": digest.hex(),
@@ -1486,6 +1774,16 @@ async def test_confirm_replays_expired_history_after_archive_and_cancellation(
     assert Preview.model_validate(replay.json()) == accepted.model_copy(
         update={"cancellation_id": cancellation}
     )
+    restored = await client.post(
+        account_url + "/restore",
+        json={"request_id": str(uuid4())},
+        headers=headers(client),
+    )
+    assert restored.status_code == 200, restored.text
+    after_restore = await client.post(
+        confirm_url(path), json=payload, headers=headers(client)
+    )
+    assert after_restore.status_code == 200 and after_restore.json() == replay.json()
     async with financial_engine.connect() as connection:
         assert (
             await connection.scalar(
@@ -2892,6 +3190,21 @@ async def test_preview_match_and_observation_pages(
         },
     )
     assert refreshed.status_code == 200, refreshed.text
+    found = await client.get(
+        f"{path}/matches/{group}", params={"movement_id": move["movement_id"]}
+    )
+    assert found.status_code == 200, found.text
+    historical = found.json()["items"][0]
+    assert historical["fact_id"] == fact["fact_id"]
+    assert historical["match"] == "cancelled"
+    assert historical["cancellation_id"] is not None
+    assert historical["warning"]["code"] == "cancelled_match"
+    pending = Preview.model_validate(refreshed.json())
+    denied = await client.post(
+        confirm_url(path), headers=headers(client), json=confirm_payload(pending)
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == "preview_unavailable"
     payload["expected_preview_version"] = refreshed.json()["preview_version"]
     cancelled = await client.patch(
         f"{path}/decisions", json=payload, headers=headers(client)
@@ -2904,6 +3217,19 @@ async def test_preview_match_and_observation_pages(
     )
     assert inserted.status_code == 200, inserted.text
     assert inserted.json()["summary"]["pending_count"] == 0
+    reviewed = Preview.model_validate(inserted.json())
+    accepted = await client.post(
+        confirm_url(path), headers=headers(client), json=confirm_payload(reviewed)
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["batch_id"] != str(existing.batch)
+    new_fact = next(
+        item
+        for item in accepted.json()["accepted_result"]["movements"]
+        if item["movement_id"] == move["movement_id"]
+    )
+    assert new_fact["decision"] == "insert"
+    assert new_fact["transaction_id"] != historical["fact_id"]
 
 
 async def test_match_decisions_are_atomic_and_retained_by_unchanged_group(
@@ -3257,6 +3583,51 @@ async def test_overlapping_workbook_links_one_purchase_and_inserts_the_other(
         for move in first_result["movements"]
         if move["movement_id"] == original_purchase
     )
+    original_url = f"/api/v1/transactions/{original_id}"
+    original = (await client.get(original_url)).json()
+    manual = await client.patch(
+        original_url + "/category",
+        headers=headers(client),
+        json={
+            "expected_revision": original["revision"],
+            "request_id": str(uuid4()),
+            "category_id": None,
+        },
+    )
+    assert manual.status_code == 200, manual.text
+    assert manual.json()["category_origin"] == "manual"
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        category = await connection.scalar(
+            text(
+                "SELECT id FROM categories WHERE user_id=:id AND kind='expense' LIMIT 1"
+            ),
+            {"id": owner},
+        )
+        historical = await book(
+            connection,
+            ("-1000.00",),
+            owner=owner,
+            account=target,
+            occurred_on="2026-10-01",
+        )
+        cancellation = await cancel(connection, historical)
+
+    rule = await client.post(
+        "/api/v1/categorization-rules",
+        headers=headers(client),
+        json={"category_id": str(category), "pattern": "new rule", "priority": 1},
+    )
+    assert rule.status_code == 201, rule.text
+    changed = await client.patch(
+        rule.headers["location"],
+        headers=headers(client),
+        json={"pattern": original["description"]},
+    )
+    assert changed.status_code == 200, changed.text
+    assert (await upload(client, "approved")).json() == first.json()
 
     path, published, _ = await map_workbook(
         client, target, workbook_with_repeated_purchases()
@@ -3274,13 +3645,21 @@ async def test_overlapping_workbook_links_one_purchase_and_inserts_the_other(
                 f"{path}/matches/{group}", params={"movement_id": movement_id}
             )
             assert matches.status_code == 200, matches.text
-            (candidate,) = matches.json()["items"]
+            candidate, *history = matches.json()["items"]
             assert candidate["match"] == "exact"
+            assert candidate["warning"] is None
             if row["sheet"] == "Расходы":
                 assert candidate["fact_id"] == original_id
+                (cancelled,) = history
+                assert cancelled["fact_id"] == str(historical.facts[0])
+                assert cancelled["match"] == "cancelled"
+                assert cancelled["cancellation_id"] == str(cancellation)
+                assert cancelled["warning"]["code"] == "cancelled_match"
                 if row["row_number"] == 4:
                     decisions.append({"movement_id": movement_id, "decision": "insert"})
                     continue
+            else:
+                assert history == []
             decisions.append(
                 {
                     "movement_id": movement_id,
@@ -3312,6 +3691,7 @@ async def test_overlapping_workbook_links_one_purchase_and_inserts_the_other(
         if move["decision"] == "insert"
     )
     assert new_id not in {move["transaction_id"] for move in first_result["movements"]}
+    assert (await client.get(original_url)).json() == original | manual.json()
 
     async with financial_engine.connect() as connection:
         purchases = await connection.execute(
@@ -3327,7 +3707,12 @@ async def test_overlapping_workbook_links_one_purchase_and_inserts_the_other(
             (3, "link", UUID(original_id)),
             (4, "insert", UUID(new_id)),
         ]
-        assert await connection.scalar(text("SELECT count(*) FROM transactions")) == 8
+        assert (
+            await connection.scalar(
+                text("SELECT count(*) FROM transactions WHERE cancelled_by_id IS NULL")
+            )
+            == 8
+        )
 
 
 async def test_same_workbook_can_be_confirmed_independently_by_each_owner(
@@ -3369,6 +3754,7 @@ async def test_same_workbook_can_be_confirmed_independently_by_each_owner(
 async def test_expired_and_cancelled_reuploads_return_saved_state(
     clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
     financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, other = clients
     target = UUID(await account(client, "Main"))
@@ -3427,7 +3813,61 @@ async def test_expired_and_cancelled_reuploads_return_saved_state(
     assert denied.status_code == 409
     assert denied.json()["error"]["code"] == "preview_unavailable"
     cancelled_retry = repeated.headers["location"].removesuffix("/preview") + "/retry"
-    assert (await upload(client, "approved", path=cancelled_retry)).status_code == 409
+    parsing = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def hold_staging(
+        sessions: Callable[[], AsyncSession],
+        workbook: ReceivedWorkbook,
+        *,
+        user_id: UUID,
+        attempt_id: UUID,
+        deadline: float,
+    ) -> WorkbookSummary | ParserIssue:
+        parsing.set()
+        await proceed.wait()
+        return await staging.stage_workbook(
+            sessions,
+            workbook,
+            user_id=user_id,
+            attempt_id=attempt_id,
+            deadline=deadline,
+        )
+
+    async def retry_with_lost_response() -> None:
+        async def lose_created(response: httpx.Response) -> None:
+            if response.status_code == 201:
+                raise httpx.ReadError(
+                    "Retry response was lost", request=response.request
+                )
+
+        client.event_hooks["response"].append(lose_created)
+        try:
+            with pytest.raises(httpx.ReadError, match="Retry response was lost"):
+                await upload(client, "approved", path=cancelled_retry)
+        finally:
+            client.event_hooks["response"].remove(lose_created)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(preview, "stage_workbook", hold_staging)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            tasks.create_task(retry_with_lost_response())
+            await parsing.wait()
+            concurrent = await upload(client, "approved", path=cancelled_retry)
+            assert concurrent.status_code == 429, concurrent.text
+            assert concurrent.json()["error"]["code"] == "import_busy"
+            proceed.set()
+    retried = await upload(client, "approved", path=cancelled_retry)
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["batch_id"] == repeated.json()["batch_id"]
+    assert retried.json()["attempt_id"] != repeated.json()["attempt_id"]
+    assert retried.json()["summary"]["movement_count"] == 7
+    history = await client.get(f"{IMPORTS}/batches/{seeded[0].batch}/attempts")
+    assert [item["attempt_id"] for item in history.json()["items"]] == [
+        retried.json()["attempt_id"],
+        repeated.json()["attempt_id"],
+    ]
+    assert (await upload(client, "approved")).json() == repeated.json()
     expired_retry = expired.headers["location"].removesuffix("/preview") + "/retry"
     restarted = await upload(client, "empty_workbook", path=expired_retry)
     assert restarted.status_code == 201
