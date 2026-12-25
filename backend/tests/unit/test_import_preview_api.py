@@ -138,3 +138,44 @@ async def test_import_decisions_checks_origin_before_reading_body(
         "link",
         "pending",
     }
+
+
+@pytest.mark.asyncio
+async def test_import_cancellation_checks_access_and_documents_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FINANCEIQ_APP_ENV", "test")
+    monkeypatch.setenv("FINANCEIQ_PUBLIC_ORIGIN", "https://test")
+    monkeypatch.setenv(
+        "FINANCEIQ_DATABASE_URL",
+        "postgresql+asyncpg://synthetic:synthetic@127.0.0.1/financeiq",
+    )
+    app = create_app()
+    app.state.session_factory = async_sessionmaker()
+    path = "/api/v1/imports/attempts/{attempt_id}/cancellation"
+    url = path.format(attempt_id="ac2faa1a-2547-4883-ad35-d4d8c57595cb")
+
+    async def body() -> AsyncIterator[bytes]:
+        pytest.fail("The cancellation body was read before the origin check.")
+        yield b""
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://test"
+    ) as client:
+        preview = await client.get(url + "/preview")
+        denied = await client.post(url, content=body())
+    assert preview.status_code == 401
+    assert denied.status_code == 403
+    assert (
+        preview.headers["cache-control"]
+        == denied.headers["cache-control"]
+        == "no-store"
+    )
+    paths = app.openapi()["paths"]
+    assert "409" in paths[path + "/preview"]["get"]["responses"]
+    assert (
+        paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"][
+            "$ref"
+        ]
+        == "#/components/schemas/ConfirmCancellationRequest"
+    )

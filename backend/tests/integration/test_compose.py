@@ -283,6 +283,32 @@ class ComposeIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(len(history.json()["accepted_result"]["movements"]), 20_000)
         self.assertEqual(self.sql("SELECT count(*) FROM transactions"), "20000")
+        cancellation_url = path.removesuffix("/preview") + "/cancellation"
+        preview = client.get(cancellation_url + "/preview", timeout=30)
+        self.assertEqual(preview.status_code, 200, preview.text[:1000])
+        cancellation = preview.json()
+        self.assertTrue(cancellation["can_cancel"])
+        self.assertEqual(len(cancellation["excluded"]), 20_000)
+        cancelled = client.post(
+            cancellation_url,
+            headers=headers,
+            timeout=120,
+            json={
+                "plan_version": cancellation["plan_version"],
+                "preview_digest": cancellation["preview_digest"],
+                "confirm_cancellation": True,
+                "reason": "Synthetic correction",
+            },
+        )
+        self.assertEqual(cancelled.status_code, 200, cancelled.text[:1000])
+        self.assertEqual(len(cancelled.json()["result"]["excluded_ids"]), 20_000)
+        replay = client.get(cancellation_url, timeout=30)
+        self.assertEqual(replay.status_code, 200, replay.text[:1000])
+        self.assertTrue(replay.json() == cancelled.json())
+        self.assertEqual(
+            self.sql("SELECT count(*) FROM transactions WHERE cancelled_by_id IS NULL"),
+            "0",
+        )
 
     def check_import_recovery_after_backend_kill(self) -> None:
         interrupted, expired = uuid4(), uuid4()
@@ -421,7 +447,7 @@ class ComposeIntegrationTests(unittest.TestCase):
         current = self.compose(
             "run", "--rm", "--no-deps", "migrate", "migrate", "current"
         )
-        self.assertIn("0023 (head)", current.stdout)
+        self.assertIn("0024 (head)", current.stdout)
         self.compose("run", "--rm", "--no-deps", "migrate", "migrate", "check")
 
         for service, targets in (

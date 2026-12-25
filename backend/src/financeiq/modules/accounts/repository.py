@@ -6,9 +6,12 @@ from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import (
+    Date,
     DateTime,
     Nullable,
     Select,
+    Uuid,
+    column,
     func,
     insert,
     literal,
@@ -16,7 +19,7 @@ from sqlalchemy import (
     tuple_,
     update,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
@@ -53,6 +56,14 @@ class ConfirmedHistory:
     confirmed_at: datetime
     revoked_at: datetime | None
     revocation_action_type: str | None
+
+
+@dataclass(frozen=True)
+class HistoryInterval:
+    confirmation_id: UUID
+    account_id: UUID
+    start_date: date
+    end_date: date
 
 
 class AccountRepository:
@@ -329,6 +340,45 @@ class AccountRepository:
         )
         rows = (await self._session.execute(statement)).tuples()
         return [(start, end) for start, end in rows]
+
+    async def history_covering_days(
+        self, account_days: set[tuple[UUID, date]]
+    ) -> list[HistoryInterval]:
+        if not account_days:
+            return []
+        accounts, days = zip(*sorted(account_days), strict=True)
+        affected = (
+            func.unnest(
+                literal(list(accounts), ARRAY(Uuid)), literal(list(days), ARRAY(Date))
+            )
+            .table_valued(column("account_id", Uuid), column("day", Date))
+            .render_derived(name="affected")
+        )
+        coverage = HistoryConfirmation
+        covered = (
+            select(1)
+            .select_from(affected)
+            .where(
+                affected.c.account_id == coverage.account_id,
+                affected.c.day.between(coverage.start_date, coverage.end_date),
+            )
+            .exists()
+        )
+        statement = (
+            select(
+                coverage.id, coverage.account_id, coverage.start_date, coverage.end_date
+            )
+            .where(
+                coverage.user_id == self._user_id,
+                coverage.revocation_action_id.is_(None),
+                covered,
+            )
+            .order_by(coverage.id)
+        )
+        return [
+            HistoryInterval(*row)
+            for row in (await self._session.execute(statement)).tuples()
+        ]
 
     async def has_active_history_confirmation(
         self, account_id: UUID, start_date: date, end_date: date

@@ -14,7 +14,7 @@ from financeiq.modules.imports.attempt_status import (
     PreviewStatus,
     effective_attempt_status,
 )
-from financeiq.modules.imports.history_repository import AttemptRow
+from financeiq.modules.imports.history_repository import AttemptRow, CancellationRow
 
 
 def _utc(value: datetime) -> datetime:
@@ -190,13 +190,18 @@ async def read_cancellation(
         row = await history_repository.read_cancellation(session, user_id, attempt_id)
         if row is None:
             raise ImportHistoryNotFound
-        batch_id, cancellation_id, cancelled_at, reason, result = row
-        assert reason is not None
-        return ImportCancellationDetail(
-            batch_id=batch_id,
-            attempt_id=attempt_id,
-            cancellation_id=cancellation_id,
-            cancelled_at=cancelled_at,
-            reason=reason,
-            result=result,
-        )
+        return cancellation_detail(attempt_id, row)
+
+
+def cancellation_detail(
+    attempt_id: UUID, row: CancellationRow
+) -> ImportCancellationDetail:
+    assert row.reason is not None
+    return ImportCancellationDetail(
+        batch_id=row.batch_id,
+        attempt_id=attempt_id,
+        cancellation_id=row.cancellation_id,
+        cancelled_at=row.cancelled_at,
+        reason=row.reason,
+        result=row.result,
+    )

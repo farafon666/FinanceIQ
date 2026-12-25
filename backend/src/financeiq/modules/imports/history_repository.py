@@ -1,6 +1,7 @@
 """Owner-scoped reads of import history and immutable action results."""
 
 from datetime import datetime
+from typing import NamedTuple
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -16,7 +17,16 @@ from financeiq.modules.imports.models import (
 )
 
 type AttemptRow = tuple[ImportAttempt, bool, datetime | None, UUID | None]
-type CancellationRow = tuple[UUID, UUID, datetime, str | None, dict[str, JsonValue]]
+
+
+class CancellationRow(NamedTuple):
+    batch_id: UUID
+    cancellation_id: UUID
+    cancelled_at: datetime
+    reason: str | None
+    result: dict[str, JsonValue]
+    plan_version: int
+    plan_digest: bytes
 
 
 def _attempts(user_id: UUID) -> Select[tuple[ImportAttempt, bool, datetime, UUID]]:
@@ -166,6 +176,8 @@ async def read_cancellation(
             FinancialAction.created_at,
             FinancialAction.reason,
             FinancialAction.details["result"],
+            FinancialAction.plan_version,
+            FinancialAction.plan_digest,
         )
         .select_from(cancellation)
         .join(
@@ -186,4 +198,5 @@ async def read_cancellation(
         )
         .where(cancellation.user_id == user_id, cancellation.attempt_id == attempt_id)
     )
-    return (await session.execute(statement)).tuples().one_or_none()
+    row = (await session.execute(statement)).tuples().one_or_none()
+    return None if row is None else CancellationRow(*row)

@@ -119,6 +119,21 @@ class ImportedTransfer:
 
 
 @dataclass(frozen=True)
+class CancellationRelationship:
+    kind: Literal["transfer", "refund"]
+    id: UUID
+    from_transaction_id: UUID | None
+    to_transaction_id: UUID | None
+
+    def transaction_ids(self) -> set[UUID]:
+        return {
+            identity
+            for identity in (self.from_transaction_id, self.to_transaction_id)
+            if identity is not None
+        }
+
+
+@dataclass(frozen=True)
 class TransferSide:
     id: UUID
     revision: int

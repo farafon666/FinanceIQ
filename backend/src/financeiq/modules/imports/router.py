@@ -27,6 +27,13 @@ from financeiq.modules.auth.dependencies import (
     CurrentWriteSession,
 )
 from financeiq.modules.imports import history
+from financeiq.modules.imports.cancellation import (
+    CancellationConflict,
+    CancellationPreview,
+    ConfirmCancellationRequest,
+    confirm_cancellation,
+    preview_cancellation,
+)
 from financeiq.modules.imports.confirm import confirm_import
 from financeiq.modules.imports.financial_decisions import InvalidFinancialDecision
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
@@ -76,6 +83,7 @@ from financeiq.modules.imports.xlsx_supervisor import ParseFailure, ParseWorkerE
 
 IMPORTS_PREFIX = "/imports"
 _PREVIEW = "/attempts/{attempt_id}/preview"
+_CANCELLATION = "/attempts/{attempt_id}/cancellation"
 _LIMIT = Annotated[int, Query(ge=1, le=100)]
 _GROUP_ID = Annotated[int, Path(ge=1)]
 _HISTORY_ERRORS: dict[int | str, dict[str, Any]] = {
@@ -85,6 +93,8 @@ _HISTORY_ERRORS: dict[int | str, dict[str, Any]] = {
 }
 _HISTORY_RESOURCE_ERRORS = _HISTORY_ERRORS | {404: {"model": ErrorResponse}}
 _CONFLICT_MESSAGES = {
+    "cancellation_blocked": "Отмену блокируют действующие зависимости. Проверьте предварительный просмотр.",
+    "cancellation_plan_conflict": "Импорт уже отменён. Откройте сохранённый результат отмены.",
     "import_content_limit": "Достигнут предел трёх книг с неподтверждённым содержимым.",
     "import_file_mismatch": "Загрузите тот же XLSX. Изменённую книгу загрузите отдельно.",
     "preview_unavailable": "Предварительный просмотр недоступен для этого действия.",
@@ -191,7 +201,7 @@ class _ImportsRoute(SameOriginRoute):
                     error.code,
                     "Импорт уже подтверждён. Откройте сохранённый результат импорта.",
                 ) from None
-            except PreviewConflict as error:
+            except (PreviewConflict, CancellationConflict) as error:
                 raise RequestConflict(
                     error.code, _CONFLICT_MESSAGES[error.code]
                 ) from None
@@ -392,11 +402,40 @@ async def get_import_attempt(
     return await history.read_attempt(session, owner.user_id, attempt_id)
 
 
-@router.get("/attempts/{attempt_id}/cancellation", responses=_HISTORY_RESOURCE_ERRORS)
+@router.get(_CANCELLATION, responses=_HISTORY_RESOURCE_ERRORS)
 async def get_import_cancellation(
     attempt_id: UUID, owner: CurrentSession, session: DatabaseSession
 ) -> history.ImportCancellationDetail:
     return await history.read_cancellation(session, owner.user_id, attempt_id)
+
+
+@router.get(
+    _CANCELLATION + "/preview",
+    responses=_HISTORY_RESOURCE_ERRORS | {409: {"model": ErrorResponse}},
+)
+async def get_cancellation_preview(
+    attempt_id: UUID, owner: CurrentSession, session: DatabaseSession
+) -> CancellationPreview:
+    return await preview_cancellation(session, owner.user_id, attempt_id)
+
+
+@router.post(
+    _CANCELLATION,
+    openapi_extra=json_request_body(ConfirmCancellationRequest)
+    | {"parameters": _WRITE_HEADERS},
+    responses=_HISTORY_RESOURCE_ERRORS
+    | {status: {"model": ErrorResponse} for status in (400, 403, 408, 409, 413, 415)},
+)
+async def post_cancellation(
+    attempt_id: UUID,
+    request: Request,
+    owner: CurrentWriteSession,
+    session: DatabaseSession,
+) -> history.ImportCancellationDetail:
+    payload = await _read_preview_change(request, ConfirmCancellationRequest)
+    return await _until_disconnect(
+        request, confirm_cancellation(session, owner.user_id, attempt_id, payload)
+    )
 
 
 @router.post(

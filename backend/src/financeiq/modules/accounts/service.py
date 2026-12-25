@@ -18,6 +18,7 @@ from financeiq.modules.accounts.repository import (
     AccountRepository,
     ConfirmedBalance,
     ConfirmedHistory,
+    HistoryInterval,
 )
 from financeiq.modules.auth.service import get_profile_timezone
 from financeiq.modules.transactions.queries import (
@@ -34,6 +35,14 @@ from financeiq.shared.money import format_money
 
 _PLAN_VERSION = 1
 _SCHEMA_VERSION = 1
+
+
+async def history_affected_by_cancellation(
+    session: AsyncSession, *, user_id: UUID, account_days: set[tuple[UUID, date]]
+) -> list[HistoryInterval]:
+    return await AccountRepository(session, user_id=user_id).history_covering_days(
+        account_days
+    )
 
 
 class AccountNotFound(Exception):

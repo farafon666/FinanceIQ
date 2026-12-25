@@ -7,13 +7,30 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Select, and_, case, cast, func, or_, select, tuple_
+from sqlalchemy import (
+    BigInteger,
+    Select,
+    Uuid,
+    and_,
+    any_,
+    case,
+    cast,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    tuple_,
+    update,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from financeiq.db.financial_actions import FinancialActionTransaction
 from financeiq.modules.transactions.contracts import (
     BasicTransactionKind,
+    CancellationRelationship,
     ImportedTransfer,
     InvalidImportedFact,
     NewImportedFact,
@@ -389,6 +406,112 @@ class TransactionRepository:
             for link in links
         )
         await self._session.flush()
+
+    async def import_cancellation_relationships(
+        self, accepted_action_id: UUID, excluded_ids: set[UUID]
+    ) -> list[CancellationRelationship]:
+        ids = literal(sorted(excluded_ids), ARRAY(Uuid))
+        link = TransferLink
+        transfers = (
+            select(link.id, link.outgoing_transaction_id, link.incoming_transaction_id)
+            .where(
+                link.user_id == self._user_id,
+                link.cancelled_by_id.is_(None),
+                link.ended_by_action_id.is_(None),
+                or_(
+                    link.outgoing_transaction_id == any_(ids),
+                    link.incoming_transaction_id == any_(ids),
+                    link.confirmation_action_id == accepted_action_id,
+                ),
+            )
+            .order_by(link.id)
+        )
+        fact = Transaction
+        refunds = (
+            select(fact.id, fact.refund_of_transaction_id)
+            .where(
+                fact.user_id == self._user_id,
+                fact.kind == "refund",
+                fact.cancelled_by_id.is_(None),
+                or_(
+                    and_(
+                        fact.refund_of_transaction_id.is_not(None), fact.id == any_(ids)
+                    ),
+                    fact.refund_of_transaction_id == any_(ids),
+                    fact.refund_action_id == accepted_action_id,
+                ),
+            )
+            .order_by(fact.id)
+        )
+        return [
+            CancellationRelationship("transfer", identity, outgoing, incoming)
+            for identity, outgoing, incoming in (
+                await self._session.execute(transfers)
+            ).tuples()
+        ] + [
+            CancellationRelationship("refund", identity, identity, original)
+            for identity, original in (await self._session.execute(refunds)).tuples()
+        ]
+
+    async def exclude_imported_facts(
+        self,
+        *,
+        action_id: UUID,
+        cancellation_id: UUID,
+        transaction_ids: set[UUID],
+        transfer_link_ids: set[UUID],
+    ) -> None:
+        if not transaction_ids:
+            return
+        before = {
+            fact.id: TransactionState.model_validate(fact, from_attributes=True)
+            for fact in await self.get_active_facts(transaction_ids)
+        }
+        if before.keys() != transaction_ids:
+            raise InvalidImportedFact("A fact to exclude is no longer active.")
+        if transfer_link_ids:
+            link = TransferLink
+            ended = await self._session.scalars(
+                update(link)
+                .where(
+                    link.user_id == self._user_id,
+                    link.id.in_(transfer_link_ids),
+                    link.cancelled_by_id.is_(None),
+                    link.ended_by_action_id.is_(None),
+                )
+                .values(cancelled_by_id=cancellation_id)
+                .returning(link.id)
+            )
+            if set(ended) != transfer_link_ids:
+                raise InvalidImportedFact("A transfer to exclude is no longer active.")
+
+        fact = Transaction
+        updated = await self._session.scalars(
+            update(fact)
+            .where(
+                fact.user_id == self._user_id,
+                fact.id.in_(transaction_ids),
+                fact.cancelled_by_id.is_(None),
+            )
+            .values(cancelled_by_id=cancellation_id, last_action_id=action_id)
+            .returning(fact)
+            .execution_options(synchronize_session=False, populate_existing=True)
+        )
+        await self._session.execute(
+            insert(FinancialActionTransaction),
+            [
+                {
+                    "user_id": self._user_id,
+                    "action_id": action_id,
+                    "transaction_id": record.id,
+                    "before_state": before[record.id].model_dump(mode="json"),
+                    "after_state": TransactionState.model_validate(
+                        record, from_attributes=True
+                    ).model_dump(mode="json"),
+                }
+                for record in updated
+            ],
+        )
 
     async def _record_change(
         self, fact: Transaction, before: TransactionState, *, action_id: UUID

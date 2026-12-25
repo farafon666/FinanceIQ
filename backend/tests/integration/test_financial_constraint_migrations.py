@@ -1904,6 +1904,32 @@ def test_evidence_revision_roundtrip_preserves_legacy_import_results(
             assert check.returncode == 0, check.stderr
 
 
+def test_cancellation_effects_revision_preserves_existing_history(
+    constraint_database: TestPostgres,
+) -> None:
+    database = constraint_database
+    result = database.alembic("downgrade", "0023")
+    assert result.returncode == 0, result.stderr
+
+    async def seed(connection: AsyncConnection) -> None:
+        value = await book(connection, ("-100.00", "20.00"))
+        await confirmation(connection, value)
+        await cancel(connection, value)
+
+    command(database, seed, runtime=True)
+    before = snapshot(database)
+    functions = financial_functions(database)
+    for direction, target in (
+        ("upgrade", "0024"),
+        ("downgrade", "0023"),
+        ("upgrade", "0024"),
+    ):
+        result = database.alembic(direction, target)
+        assert result.returncode == 0, result.stderr
+        assert snapshot(database) == before
+        assert (financial_functions(database) == functions) == (target == "0023")
+
+
 def test_head_metadata_trigger_timing_and_restricted_functions(
     constraint_database: TestPostgres,
 ) -> None:

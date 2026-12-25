@@ -101,6 +101,7 @@ class ApplicationTests(unittest.TestCase):
                         "/api/v1/imports/batches/{batch_id}/attempts",
                         "/api/v1/imports/attempts/{attempt_id}",
                         "/api/v1/imports/attempts/{attempt_id}/cancellation",
+                        "/api/v1/imports/attempts/{attempt_id}/cancellation/preview",
                         "/api/v1/imports/attempts/{attempt_id}/confirm",
                         "/api/v1/imports/attempts/{attempt_id}/retry",
                         "/api/v1/imports/attempts/{attempt_id}/abandon",

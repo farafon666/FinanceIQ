@@ -27,6 +27,7 @@ from financeiq.modules.imports.queries import (
 )
 from financeiq.modules.transactions.contracts import (
     BasicTransactionKind,
+    CancellationRelationship,
     ConfirmUnlinkedRefund,
     ImportedTransfer,
     ImportFactDetails,
@@ -316,6 +317,35 @@ async def import_financial_relationships(
         await repository.write_import_relationships(
             action_id=action_id, changes=changes, links=links
         )
+
+
+async def read_import_cancellation_relationships(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    accepted_action_id: UUID,
+    excluded_ids: set[UUID],
+) -> list[CancellationRelationship]:
+    return await TransactionRepository(
+        session, user_id=user_id
+    ).import_cancellation_relationships(accepted_action_id, excluded_ids)
+
+
+async def exclude_imported_facts(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    action_id: UUID,
+    cancellation_id: UUID,
+    transaction_ids: set[UUID],
+    transfer_link_ids: set[UUID],
+) -> None:
+    await TransactionRepository(session, user_id=user_id).exclude_imported_facts(
+        action_id=action_id,
+        cancellation_id=cancellation_id,
+        transaction_ids=transaction_ids,
+        transfer_link_ids=transfer_link_ids,
+    )
 
 
 async def get_transaction(

@@ -430,3 +430,16 @@ Preview возвращает `id`, `revision`, `account_id`, `occurred_on`, `amo
 Оба списка используют `limit`, `cursor` и страницу `{items, next_cursor}` по §2. Книги идут в порядке `created_at DESC, id ASC`, попытки — `attempt_number DESC`. Курсор привязан к владельцу, списку, порядку и родительской книге для списка попыток. Размер страницы можно изменить при продолжении. Детальные ответы выдаются целиком.
 
 Без сессии возвращается `401 authentication_required`. Чужие и отсутствующие книги и попытки дают одинаковый `404 not_found`. Для собственной попытки без сохранённой отмены маршрут отмены также возвращает `404 not_found`. Неприменимый, пустой или некорректный курсор даёт `422 invalid_cursor`. Неверный UUID или размер страницы даёт `422 validation_error`. [Жизненный цикл импорта](FACT_LIFECYCLE.md#7-история-решений-и-последствия-для-схемы)
+
+## 11. Отмена принятого импорта
+
+| Маршрут | Ответ `200` |
+| --- | --- |
+| `GET /api/v1/imports/attempts/{attempt_id}/cancellation/preview` | `batch_id`, `attempt_id`, `accepted_action_id`, `plan_version`, `preview_digest`, `can_cancel` и последствия отмены конкретного принятого результата. |
+| `POST /api/v1/imports/attempts/{attempt_id}/cancellation` | Сохранённый результат в формате `GET …/cancellation` после commit. Тело запроса содержит `plan_version`, `preview_digest`, `confirm_cancellation: true` и непустую `reason`. Краевые пробелы причины удаляются. |
+
+Preview выдаёт `mappings`, `excluded` и `preserved_links`. Каждое движение содержит `transaction_id`, `account_id`, локальный день `occurred_on` и подписанную точную строку `amount` в RUB. Массивы `excluded_totals` и `preserved_link_totals` содержат отдельные счётчики и подписанные суммы по счетам. `history_confirmations` перечисляет интервалы к отзыву по ID, счёту и датам. `internal_relationships` показывает связи внутри набора исключения. `blocking_observations` содержит книгу, попытку и операцию другого действующего принятия. `blocking_relationships` содержит тип, ID и стороны действующей связи, блокирующей отмену. Preview доступен и для принятых книг с архивными счетами.
+
+Маршруты требуют действующую сессию владельца и возвращают `Cache-Control: no-store`. POST проверяет `Origin` и `X-CSRF-Token` до чтения JSON. Чужая и отсутствующая попытки дают одинаковый `404 not_found`. Некорректное тело, пустая причина и отсутствие явного согласия дают `422 validation_error`.
+
+Для непринятой попытки и для preview уже отменённой попытки возвращается `409 preview_unavailable`. При изменении плана POST возвращает `409 stale_preview`. Актуальный план с зависимостями возвращает `409 cancellation_blocked`. После успешной отмены повтор той же версии и digest возвращает сохранённый результат и исходную причину. Другой план той же уже отменённой попытки даёт `409 cancellation_plan_conflict`. После потери ответа результат доступен через `GET …/cancellation` и точный повтор POST. Сохранённый результат содержит исключённые операции и `revoked_history_confirmation_ids`. [Правила отмены](FACT_LIFECYCLE.md#4-условия-preview-и-атомарность-отмены)

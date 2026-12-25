@@ -29,6 +29,7 @@ from financeiq.db.financial_actions import insert_financial_action
 from financeiq.db.session import create_session_factory, transaction
 from financeiq.main import create_app
 from financeiq.modules.auth.dependencies import CSRF_COOKIE, CSRF_HEADER
+from financeiq.modules.imports import cancellation as cancellation_service
 from financeiq.modules.imports import cleanup as import_cleanup
 from financeiq.modules.imports import confirm as confirmation_service
 from financeiq.modules.imports import preview, staging
@@ -52,6 +53,7 @@ from financeiq.modules.imports.upload import (
 from financeiq.modules.imports.xlsx_parser import parse_workbook
 from financeiq.modules.imports.xlsx_supervisor import ParseFailure, ParseWorkerError
 from financeiq.modules.imports.xlsx_types import WorkbookEvent
+from financeiq.modules.transactions.service import exclude_imported_facts
 from tests.support.financial import (
     archive_account,
     book,
@@ -59,6 +61,7 @@ from tests.support.financial import (
     classify,
     confirmation,
     linked_book,
+    transfer,
 )
 from tests.support.money_manager_xlsx import (
     CASES,
@@ -750,6 +753,543 @@ async def test_import_history_reads_saved_confirm_and_cancellations(
         assert cancelled["result"]["excluded_ids"] == excluded
         assert cancelled["result"]["preserved_link_ids"] == [str(credit.facts[0])]
         assert "accepted_plan" not in cancelled
+
+
+def cancellation_payload(plan: dict[str, object]) -> dict[str, object]:
+    return {
+        "plan_version": plan["plan_version"],
+        "preview_digest": plan["preview_digest"],
+        "confirm_cancellation": True,
+        "reason": "  Synthetic correction  ",
+    }
+
+
+@pytest.mark.parametrize("mode", ["insert", "mixed", "link"])
+async def test_cancel_book_through_api(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    mode: str,
+) -> None:
+    client, other = clients
+    target = UUID(await account(client, "Cancellation target"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        credit = await book(connection, ("100.00",), owner=owner, account=target)
+        if mode == "link":
+            value = await linked_book(connection, credit)
+            excluded, preserved = [], [credit.facts[0]]
+        elif mode == "mixed":
+            value = await book(
+                connection,
+                ("-110.00", "100.00"),
+                owner=owner,
+                transfer_row=True,
+                linked_incoming=credit,
+            )
+            excluded, preserved = [value.facts[0]], [credit.facts[0]]
+        else:
+            value = await book(connection, owner=owner, account=target)
+            excluded, preserved = [value.facts[0]], []
+        coverage = {
+            await confirmation(connection, value),
+            await confirmation(connection, value, start="2026-09-30"),
+        }
+        outside = await confirmation(
+            connection, value, start="2026-10-02", end="2026-10-02"
+        )
+        anchor = await confirmation(connection, value, balance=True, start="2026-09-30")
+    async with financial_engine.begin() as connection:
+        await archive_account(connection, value)
+
+    attempt = f"{IMPORTS}/attempts/{value.attempt}"
+    url = attempt + "/cancellation"
+    balance_url = f"/api/v1/accounts/{value.account}/balance/2026-10-01"
+    assert (await client.get(balance_url)).json()["status"] == "estimated"
+    accepted = (await client.get(attempt)).json()["accepted_result"]
+    response = await client.get(url + "/preview")
+    assert response.status_code == 200, response.text
+    plan = response.json()
+    assert plan["can_cancel"] is True
+    assert [item["transaction_id"] for item in plan["excluded"]] == list(
+        map(str, excluded)
+    )
+    assert [item["transaction_id"] for item in plan["preserved_links"]] == list(
+        map(str, preserved)
+    )
+    assert {
+        UUID(item["confirmation_id"]) for item in plan["history_confirmations"]
+    } == (coverage if excluded else set())
+    payload = cancellation_payload(plan)
+    assert (await other.get(url + "/preview")).status_code == 404
+    assert (
+        await other.post(url, json=payload, headers=headers(other))
+    ).status_code == 404
+    assert (await client.post(url, json=payload)).status_code == 403
+    assert (
+        await client.post(url, json=payload | {"reason": " "}, headers=headers(client))
+    ).status_code == 422
+
+    response = await client.post(url, json=payload, headers=headers(client))
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["reason"] == "Synthetic correction"
+    assert saved["result"]["excluded_ids"] == list(map(str, excluded))
+    assert saved["result"]["preserved_link_ids"] == list(map(str, preserved))
+    assert (await client.get(url)).json() == saved
+    current_balance = (await client.get(balance_url)).json()
+    assert current_balance["anchor"]["confirmation_id"] == str(anchor)
+    assert current_balance["reason"] == ("incomplete_history" if excluded else None)
+    for identity in coverage:
+        interval = await client.get(
+            f"/api/v1/accounts/{value.account}/history-confirmations/{identity}"
+        )
+        assert interval.json()["revocation_reason"] == (
+            "facts_removed" if excluded else None
+        )
+    assert (await client.get(attempt)).json()["accepted_result"] == accepted
+    assert (
+        await client.post(
+            url,
+            json=payload | {"reason": "A different reason"},
+            headers=headers(client),
+        )
+    ).json() == saved
+    conflict = await client.post(
+        url, json=payload | {"preview_digest": "0" * 64}, headers=headers(client)
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"]["code"] == "cancellation_plan_conflict"
+    async with financial_engine.connect() as connection:
+        revoked = set(
+            await connection.scalars(
+                text(
+                    "SELECT id FROM history_confirmations WHERE revocation_action_id IS NOT NULL"
+                )
+            )
+        )
+        assert revoked == (coverage if excluded else set())
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT revocation_action_id FROM balance_confirmations WHERE id=:id"
+                ),
+                {"id": anchor},
+            )
+            is None
+        )
+        assert outside not in revoked
+        assert set(
+            await connection.scalars(
+                text("SELECT id FROM transactions WHERE cancelled_by_id IS NOT NULL")
+            )
+        ) == set(excluded)
+
+
+@pytest.mark.parametrize(
+    "dependency", ["link", "refund_in", "refund_out", "transfer", "confirm_transfer"]
+)
+async def test_cancellation_preview_identifies_live_dependencies(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    dependency: str,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Dependency target"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        value = await book(connection, owner=owner, account=target)
+
+    url = f"{IMPORTS}/attempts/{value.attempt}/cancellation"
+    before = (await client.get(url + "/preview")).json()
+    assert before["can_cancel"]
+    async with financial_engine.begin() as connection:
+        if dependency == "link":
+            dependent = await linked_book(connection, value)
+        else:
+            other = await book(connection, ("100.00",), owner=owner)
+            if dependency == "confirm_transfer":
+                dependent = await linked_book(
+                    connection, value, transfer_pair=(value.facts[0], other.facts[0])
+                )
+            elif dependency == "transfer":
+                link_id = await transfer(
+                    connection, value, value.facts[0], other.facts[0]
+                )
+            else:
+                refund, original = (
+                    (other, value) if dependency == "refund_in" else (value, other)
+                )
+                await classify(
+                    connection,
+                    refund,
+                    refund.facts[0],
+                    kind="link_refund",
+                    changes={
+                        "kind": "refund",
+                        "refund_of_transaction_id": original.facts[0],
+                    },
+                )
+
+    if dependency == "confirm_transfer":
+        url = f"{IMPORTS}/attempts/{dependent.attempt}/cancellation"
+    else:
+        stale = await client.post(
+            url, json=cancellation_payload(before), headers=headers(client)
+        )
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["error"]["code"] == "stale_preview"
+    blocked = (await client.get(url + "/preview")).json()
+    assert blocked["can_cancel"] is False
+    if dependency == "link":
+        assert blocked["blocking_observations"] == [
+            {
+                "batch_id": str(dependent.batch),
+                "attempt_id": str(dependent.attempt),
+                "transaction_id": str(value.facts[0]),
+            }
+        ]
+    else:
+        (relationship,) = blocked["blocking_relationships"]
+        assert relationship["kind"] == (
+            "refund" if dependency.startswith("refund") else "transfer"
+        )
+        assert str(value.facts[0]) in (
+            relationship["from_transaction_id"],
+            relationship["to_transaction_id"],
+        )
+        if dependency == "transfer":
+            assert relationship["id"] == str(link_id)
+        if dependency == "confirm_transfer":
+            assert blocked["excluded"] == []
+    denied = await client.post(
+        url, json=cancellation_payload(blocked), headers=headers(client)
+    )
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["error"]["code"] == "cancellation_blocked"
+    assert (await client.get(url)).status_code == 404
+    if dependency == "link":
+        dependent_url = f"{IMPORTS}/attempts/{dependent.attempt}/cancellation"
+        dependent_plan = (await client.get(dependent_url + "/preview")).json()
+        response = await client.post(
+            dependent_url,
+            json=cancellation_payload(dependent_plan),
+            headers=headers(client),
+        )
+        assert response.status_code == 200, response.text
+        ready = (await client.get(url + "/preview")).json()
+        assert ready["can_cancel"] is True
+        assert ready["blocking_observations"] == []
+        assert (
+            await client.post(
+                url, json=cancellation_payload(ready), headers=headers(client)
+            )
+        ).status_code == 200
+
+
+@pytest.mark.parametrize("relationship", ["transfer", "refund"])
+async def test_cancellation_preserves_history_of_internal_relationships(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    relationship: str,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Internal relationship"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        value = await book(
+            connection,
+            ("-100.00", "100.00"),
+            owner=owner,
+            account=target,
+            transfer_row=relationship == "transfer",
+        )
+        outgoing, incoming = value.facts
+        if relationship == "transfer":
+            link_id = await transfer(connection, value, outgoing, incoming)
+        else:
+            await classify(
+                connection,
+                value,
+                incoming,
+                kind="link_refund",
+                changes={
+                    "kind": "refund",
+                    "refund_of_transaction_id": outgoing,
+                },
+            )
+    url = f"{IMPORTS}/attempts/{value.attempt}/cancellation"
+    plan = (await client.get(url + "/preview")).json()
+    assert plan["can_cancel"] is True
+    (internal,) = plan["internal_relationships"]
+    assert internal["kind"] == relationship
+    response = await client.post(
+        url, json=cancellation_payload(plan), headers=headers(client)
+    )
+    assert response.status_code == 200, response.text
+    cancelled_id = UUID(response.json()["cancellation_id"])
+    async with financial_engine.connect() as connection:
+        if relationship == "transfer":
+            assert (
+                await connection.scalar(
+                    text("SELECT cancelled_by_id FROM transfer_links WHERE id=:id"),
+                    {"id": link_id},
+                )
+                == cancelled_id
+            )
+        else:
+            assert (
+                await connection.scalar(
+                    text(
+                        "SELECT refund_of_transaction_id FROM transactions WHERE id=:id"
+                    ),
+                    {"id": incoming},
+                )
+                == outgoing
+            )
+        assert (
+            await connection.scalar(
+                text("SELECT count(*) FROM transactions WHERE cancelled_by_id=:id"),
+                {"id": cancelled_id},
+            )
+            == 2
+        )
+    for identity in (outgoing, incoming):
+        assert (await client.get(f"/api/v1/transactions/{identity}")).status_code == 404
+
+
+async def test_cancellation_rolls_back_at_commit_then_replays_after_lost_response(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Atomic cancellation"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        value = await book(
+            connection, ("-100.00", "100.00"), owner=owner, account=target
+        )
+        history_id = await confirmation(connection, value)
+    url = f"{IMPORTS}/attempts/{value.attempt}/cancellation"
+    plan = (await client.get(url + "/preview")).json()
+    payload = cancellation_payload(plan)
+
+    async def incomplete_exclusion(
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        action_id: UUID,
+        cancellation_id: UUID,
+        transaction_ids: set[UUID],
+        transfer_link_ids: set[UUID],
+    ) -> None:
+        await exclude_imported_facts(
+            session,
+            user_id=user_id,
+            action_id=action_id,
+            cancellation_id=cancellation_id,
+            transaction_ids={min(transaction_ids)},
+            transfer_link_ids=transfer_link_ids,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            cancellation_service, "exclude_imported_facts", incomplete_exclusion
+        )
+        response = await client.post(url, json=payload, headers=headers(client))
+    assert response.status_code == 500, response.text
+    assert (await client.get(url)).status_code == 404
+    assert (await client.get(url + "/preview")).json() == plan
+    async with financial_engine.connect() as connection:
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT count(*) FROM financial_actions WHERE action_type='import_cancel'"
+                )
+            )
+            == 0
+        )
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT revocation_action_id FROM history_confirmations WHERE id=:id"
+                ),
+                {"id": history_id},
+            )
+            is None
+        )
+        assert (
+            await connection.scalar(
+                text("SELECT facts_version FROM accounts WHERE id=:id"), {"id": target}
+            )
+            == 2
+        )
+
+    async def lose_response(response: httpx.Response) -> None:
+        assert response.status_code == 200, response.text
+        raise httpx.ReadError(
+            "Cancellation response was lost", request=response.request
+        )
+
+    client.event_hooks["response"].append(lose_response)
+    try:
+        with pytest.raises(httpx.ReadError, match="Cancellation response was lost"):
+            await client.post(url, json=payload, headers=headers(client))
+    finally:
+        client.event_hooks["response"].remove(lose_response)
+    saved = (await client.get(url)).json()
+    assert (
+        await client.post(url, json=payload, headers=headers(client))
+    ).json() == saved
+    async with financial_engine.connect() as connection:
+        assert (
+            await connection.scalar(
+                text("SELECT facts_version FROM accounts WHERE id=:id"), {"id": target}
+            )
+            == 4
+        )
+
+
+@pytest.mark.parametrize("first", ["cancellation", "dependency"])
+@pytest.mark.parametrize("competing", ["link", "transfer", "refund", "confirmation"])
+async def test_cancellation_serializes_with_financial_writers(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    competing: str,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Concurrent cancellation"))
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        assert isinstance(owner, UUID)
+        value = await book(connection, owner=owner, account=target)
+        other = await book(connection, ("100.00",), owner=owner)
+    url = f"{IMPORTS}/attempts/{value.attempt}/cancellation"
+    plan = (await client.get(url + "/preview")).json()
+
+    async def cancel_request() -> httpx.Response:
+        return await client.post(
+            url, json=cancellation_payload(plan), headers=headers(client)
+        )
+
+    async def write_dependency(connection: AsyncConnection) -> None:
+        if competing == "link":
+            await linked_book(connection, value)
+        elif competing == "transfer":
+            await transfer(connection, value, value.facts[0], other.facts[0])
+        elif competing == "refund":
+            await classify(
+                connection,
+                other,
+                other.facts[0],
+                kind="link_refund",
+                changes={
+                    "kind": "refund",
+                    "refund_of_transaction_id": value.facts[0],
+                },
+            )
+        else:
+            await confirmation(connection, value)
+
+    if first == "dependency":
+        async with financial_engine.begin() as connection:
+            await write_dependency(connection)
+            request = asyncio.create_task(cancel_request())
+            await wait_for_confirm_lock(connection, request)
+        response = await request
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "stale_preview"
+        assert (await client.get(url)).status_code == 404
+        return
+
+    holder: asyncio.Future[AsyncConnection] = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def pause_before_excluding(
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        action_id: UUID,
+        cancellation_id: UUID,
+        transaction_ids: set[UUID],
+        transfer_link_ids: set[UUID],
+    ) -> None:
+        holder.set_result(await session.connection())
+        await release.wait()
+        await exclude_imported_facts(
+            session,
+            user_id=user_id,
+            action_id=action_id,
+            cancellation_id=cancellation_id,
+            transaction_ids=transaction_ids,
+            transfer_link_ids=transfer_link_ids,
+        )
+
+    monkeypatch.setattr(
+        cancellation_service, "exclude_imported_facts", pause_before_excluding
+    )
+
+    history_url = f"/api/v1/accounts/{target}/history-confirmations"
+    interval = {"start_date": "2026-10-01", "end_date": "2026-10-01"}
+    reviewed = (await client.get(history_url + "/preview", params=interval)).json()
+
+    async def rejected_dependency() -> None:
+        if competing == "confirmation":
+            rejected = await client.post(
+                history_url,
+                headers=headers(client),
+                json={
+                    **interval,
+                    "request_id": str(uuid4()),
+                    "history_complete": True,
+                    "observed_facts_digest": reviewed["observed_facts_digest"],
+                },
+            )
+            assert rejected.status_code == 409, rejected.text
+            return
+        with pytest.raises(DBAPIError) as caught:
+            async with financial_engine.begin() as connection:
+                await write_dependency(connection)
+        assert getattr(caught.value.orig, "sqlstate", None) == "23514"
+
+    async with asyncio.TaskGroup() as tasks:
+        request = tasks.create_task(cancel_request())
+        async with asyncio.timeout(5):
+            connection = await holder
+        writer = tasks.create_task(rejected_dependency())
+        try:
+            await wait_for_confirm_lock(connection, writer)
+            repeated = tasks.create_task(cancel_request())
+        finally:
+            release.set()
+    response = request.result()
+    assert response.status_code == 200, response.text
+    assert repeated.result().json() == response.json()
+    async with financial_engine.connect() as connection:
+        assert (
+            await connection.scalar(text("SELECT count(*) FROM import_cancellations"))
+            == 1
+        )
+        assert (
+            await connection.scalar(text("SELECT count(*) FROM history_confirmations"))
+            == 0
+        )
 
 
 async def test_confirm_replays_saved_result_after_response_is_lost(
