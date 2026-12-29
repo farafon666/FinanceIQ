@@ -59,6 +59,7 @@ from financeiq.modules.imports.preview_schemas import (
     PreviewSummary,
     PreviewTotals,
 )
+from financeiq.modules.imports.preview_warnings import CLASSIFICATION_WARNINGS
 from financeiq.modules.imports.upload import ReceivedWorkbook
 from financeiq.modules.imports.xlsx_types import SheetName
 from financeiq.shared.financial_evidence import canonical_financial_json
@@ -546,6 +547,20 @@ async def summarize_staging(
     )
 
 
+async def staged_warning_rows(
+    session: AsyncSession, user_id: UUID, attempt_id: UUID
+) -> set[tuple[str, int]]:
+    row = ImportRow
+    result = await session.execute(
+        select(row.sheet_name, row.row_number).where(
+            row.user_id == user_id,
+            row.attempt_id == attempt_id,
+            row.raw_payload.has_key("warnings"),
+        )
+    )
+    return {(sheet, number) for sheet, number in result.tuples()}
+
+
 async def list_mappings(
     session: AsyncSession,
     user_id: UUID,
@@ -648,9 +663,12 @@ async def list_rows(
     decision = attempt.preview_plan["financial_decisions"][
         func.cast(movement.id, String)
     ]
+    review_required = attempt.preview_plan["financial_review_required"][
+        func.cast(movement.id, String)
+    ].as_boolean()
     movements = (
         await session.execute(
-            select(movement, proposed, effect, decision)
+            select(movement, proposed, effect, decision, review_required)
             .join(attempt, and_(attempt.user_id == user_id, attempt.id == attempt_id))
             .where(
                 movement.user_id == user_id,
@@ -661,12 +679,27 @@ async def list_rows(
         )
     ).tuples()
     by_row: dict[UUID, list[PreviewMovement]] = {item.id: [] for item in rows}
-    for item, proposal, financial_effect, financial_decision in movements:
+    for item, proposal, financial_effect, financial_decision, needs_review in movements:
         if isinstance(proposal, dict):
+            warning = CLASSIFICATION_WARNINGS.get(
+                proposal.get("classification_warning", "")
+            )
+            if warning is not None:
+                proposal["warnings"] = [
+                    *proposal["warnings"],
+                    warning.model_copy(
+                        update={
+                            "sheet": proposal["sheet"],
+                            "row": proposal["row"],
+                            "side": item.side if item.side != "single" else None,
+                        }
+                    ),
+                ]
             proposal = {
                 **proposal,
                 "financial_effect": financial_effect,
                 "financial_decision": financial_decision,
+                "financial_review_required": bool(needs_review),
             }
         assert item.occurred_on is not None and item.amount is not None
         by_row[item.row_id].append(

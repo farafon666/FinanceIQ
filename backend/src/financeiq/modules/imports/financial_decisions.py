@@ -70,6 +70,38 @@ class FinancialReview:
     transfers: tuple[tuple[UUID | None, UUID | None], ...]
     refund_originals: dict[UUID, UUID | None]
     existing: dict[UUID, ImportFactDetails]
+    approvals: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class FinancialApprovals:
+    previous: dict[str, JsonValue]
+    submitted: frozenset[str]
+
+    def accepts(self, key: str, inputs: JsonValue) -> bool:
+        return key in self.submitted or self.previous.get(key) == inputs
+
+    def resolve(
+        self,
+        key: str,
+        movements: dict[str, dict[str, JsonValue]],
+        existing: dict[UUID, ImportFactDetails],
+        choice: FinancialDecision,
+    ) -> tuple[FinancialLine, FinancialLine | None] | None:
+        if key not in self.submitted and key not in self.previous:
+            return None
+        identity = choice.movement_id
+        try:
+            line = _resolve(
+                movements, existing, MovementReference(movement_id=identity), identity
+            )
+            ref = _counterpart(choice)
+            other = _resolve(movements, existing, ref, identity) if ref else None
+        except InvalidFinancialDecision:
+            if key in self.submitted:
+                raise
+            return None
+        return line, other
 
 
 def saved_financial_decisions(
@@ -125,6 +157,9 @@ async def review_financial_decisions(
     choices: dict[str, FinancialDecision],
     rules: tuple[MatchingRule, ...],
     deadline: float,
+    *,
+    previous: dict[str, JsonValue],
+    submitted: Sequence[FinancialDecision] = (),
 ) -> FinancialReview:
     movements = cast(dict[str, dict[str, JsonValue]], plan["movements"])
     existing_ids: set[UUID] = set()
@@ -168,8 +203,43 @@ async def review_financial_decisions(
         session, user_id=user_id, category_ids=manual_ids
     )
     return _plan_relationships(
-        movements, choices, rules, existing, categories, deadline
+        movements,
+        choices,
+        rules,
+        existing,
+        categories,
+        deadline,
+        FinancialApprovals(
+            previous=cast(
+                dict[str, JsonValue], previous.get("financial_approvals", {})
+            ),
+            submitted=frozenset(str(item.movement_id) for item in submitted),
+        ),
     )
+
+
+def _fact_evidence(fact: ImportFactDetails) -> dict[str, JsonValue]:
+    return {
+        "state": fact.state.model_dump(mode="json"),
+        "account_id": str(fact.account_id),
+        "occurred_on": fact.occurred_on.isoformat(),
+        "amount": format_money(fact.amount),
+        "refunded_amount": format_money(fact.refunded_amount),
+        "last_refund_original_id": str(fact.last_refund_original_id)
+        if fact.last_refund_original_id
+        else None,
+    }
+
+
+def _line_evidence(line: FinancialLine) -> dict[str, JsonValue]:
+    return {
+        "id": str(line.id),
+        "account_id": str(line.account_id),
+        "occurred_on": line.occurred_on.isoformat(),
+        "amount": format_money(line.amount),
+        "mixed": line.mixed,
+        "existing": _fact_evidence(line.existing) if line.existing else None,
+    }
 
 
 def _plan_relationships(
@@ -179,29 +249,66 @@ def _plan_relationships(
     existing: dict[UUID, ImportFactDetails],
     categories: dict[UUID, str],
     deadline: float,
+    approvals: FinancialApprovals,
 ) -> FinancialReview:
     effects: dict[UUID, FinancialEffect] = {}
     transfers: list[tuple[UUID | None, UUID | None]] = []
     originals: dict[UUID, UUID | None] = {}
     claimed: set[UUID] = set()
-    refund_choices: list[tuple[UUID, FinancialLine, RefundSelection]] = []
+    approved: dict[str, JsonValue] = {}
+    dependencies: dict[UUID, ImportFactDetails] = {}
+    refund_choices: list[
+        tuple[str, FinancialLine, FinancialLine | None, RefundSelection]
+    ] = []
+
+    def approve(key: str, inputs: JsonValue, *facts: ImportFactDetails | None) -> bool:
+        if not approvals.accepts(key, inputs):
+            return False
+        approved[key] = inputs
+        dependencies.update((fact.id, fact) for fact in facts if fact is not None)
+        return True
+
     for key in sorted(choices):
         remaining_preview_time(deadline)
         choice = choices[key]
         identity = choice.movement_id
-        line = _resolve(
-            movements, existing, MovementReference(movement_id=identity), identity
-        )
-        _claim(claimed, line, identity)
+        resolved = approvals.resolve(key, movements, existing, choice)
+        if resolved is None:
+            continue
+        line, other = resolved
         selection = choice.selection
         if isinstance(selection, BasicClassification):
-            effects[line.id] = _basic_effect(
-                line, selection, movements[key], rules, categories, identity
-            )
+            try:
+                effect = _basic_effect(
+                    line, selection, movements[key], rules, categories, identity
+                )
+            except InvalidFinancialDecision:
+                if key in approvals.submitted:
+                    raise
+                continue
+            if not approve(
+                key,
+                {
+                    "line": _line_evidence(line),
+                    "effect": effect.model_dump(mode="json"),
+                },
+            ):
+                continue
+            _claim(claimed, line, identity)
+            effects[line.id] = effect
         elif isinstance(selection, TransferClassification):
-            other = None
-            if selection.counterpart is not None:
-                other = _resolve(movements, existing, selection.counterpart, identity)
+            if not approve(
+                key,
+                {
+                    "line": _line_evidence(line),
+                    "counterpart": _line_evidence(other) if other else None,
+                },
+                line.existing,
+                other.existing if other else None,
+            ):
+                continue
+            _claim(claimed, line, identity)
+            if other is not None:
                 _claim(claimed, other, identity)
                 if not valid_transfer_pair(
                     line.account_id, line.amount, other.account_id, other.amount
@@ -224,25 +331,44 @@ def _plan_relationships(
                 (outgoing.id if outgoing else None, incoming.id if incoming else None)
             )
         elif isinstance(selection, RefundSelection):
-            refund_choices.append((identity, line, selection))
+            refund_choices.append((key, line, other, selection))
 
-    refund_ids = {line.id for _, line, _ in refund_choices}
     added: dict[UUID, Decimal] = {}
     historical_limits: list[tuple[UUID, FinancialLine, ImportFactDetails]] = []
-    for identity, line, selection in refund_choices:
+    linked_choices: dict[UUID, UUID] = {}
+    original_effects = effects.copy()
+    for key, line, original, selection in refund_choices:
         remaining_preview_time(deadline)
+        identity = UUID(key)
         refund = selection.refund
-        _available(
-            line,
-            identity,
-            clear_category=refund.clear_category
-            if isinstance(refund, LinkedRefundClassification)
-            else True,
-        )
         if isinstance(refund, LinkedRefundClassification):
-            original = _resolve(movements, existing, refund.original, identity)
-            original_effect = effects.get(original.id)
-            if original.id in refund_ids or not valid_refund_original(
+            assert original is not None
+            original_effect = original_effects.get(original.id)
+            category = (
+                movements[str(original.id)]["category"]
+                if original.existing is None and original_effect is None
+                else None
+            )
+            if not approve(
+                key,
+                {
+                    "line": _line_evidence(line),
+                    "original": _line_evidence(original),
+                    "original_kind": original_effect.kind
+                    if original_effect
+                    else original.kind,
+                    "original_effect": original_effect.model_dump(mode="json")
+                    if original_effect
+                    else None,
+                    "original_category": category,
+                },
+                line.existing,
+                original.existing,
+            ):
+                continue
+            _claim(claimed, line, identity)
+            _available(line, identity, clear_category=refund.clear_category)
+            if not valid_refund_original(
                 line.amount,
                 line.occurred_on,
                 original.amount,
@@ -263,6 +389,7 @@ def _plan_relationships(
                 )
             added[original.id] = total
             originals[line.id] = original.id
+            linked_choices[line.id] = identity
             effects[line.id] = FinancialEffect(
                 kind="refund",
                 refund_original=original.reference,
@@ -272,16 +399,34 @@ def _plan_relationships(
                 else original.category_id,
             )
         else:
+            prior = (
+                existing.get(line.existing.last_refund_original_id)
+                if line.existing and line.existing.last_refund_original_id
+                else None
+            )
+            if not approve(
+                key,
+                {
+                    "line": _line_evidence(line),
+                    "prior_original": _fact_evidence(prior) if prior else None,
+                    "category_direction": categories.get(refund.category_id)
+                    if refund.category_id
+                    else None,
+                },
+                line.existing,
+                prior,
+            ):
+                continue
+            _claim(claimed, line, identity)
+            _available(line, identity, clear_category=True)
             if line.existing and line.kind != "unclassified":
                 raise InvalidFinancialDecision(
                     identity,
                     "invalid_unlinked_refund",
                     "Несвязанный возврат требует исходного типа «Не классифицировано».",
                 )
-            if line.existing and line.existing.last_refund_original_id is not None:
-                prior = existing.get(line.existing.last_refund_original_id)
-                if prior:
-                    historical_limits.append((identity, line, prior))
+            if prior is not None:
+                historical_limits.append((identity, line, prior))
             _category(
                 refund.category_id,
                 refund_category_direction(line.amount),
@@ -305,7 +450,14 @@ def _plan_relationships(
                 "refund_limit_exceeded",
                 "Возврат превышает доступную сумму прежнего оригинала.",
             )
-    return FinancialReview(effects, tuple(transfers), originals, existing)
+    for line_id, identity in linked_choices.items():
+        if originals[line_id] in originals:
+            raise InvalidFinancialDecision(
+                identity,
+                "invalid_refund_original",
+                "Выберите исходный доход или расход с противоположным знаком и подходящей датой.",
+            )
+    return FinancialReview(effects, tuple(transfers), originals, dependencies, approved)
 
 
 def _resolve(
@@ -444,14 +596,14 @@ def _basic_effect(
 def publish_financial_review(
     plan: dict[str, JsonValue],
     choices: dict[str, FinancialDecision],
-    review: FinancialReview | None,
+    review: FinancialReview,
 ) -> None:
     for field in (
         "financial_decisions",
         "financial_review_required",
         "financial_effects",
         "financial_dependencies",
-        "financial_sources",
+        "financial_approvals",
     ):
         plan.pop(field, None)
     if not choices:
@@ -460,30 +612,10 @@ def publish_financial_review(
         key: value.model_dump(mode="json", exclude_unset=True)
         for key, value in choices.items()
     }
-    if review is None:
-        plan["financial_review_required"] = True
-        return
     movements = cast(dict[str, dict[str, JsonValue]], plan["movements"])
-    source_ids = set(choices)
-    source_ids.update(
-        str(ref.movement_id)
-        for choice in choices.values()
-        if isinstance(ref := _counterpart(choice), MovementReference)
-    )
-    plan["financial_sources"] = {
-        identity: {
-            key: movements[identity].get(key)
-            for key in (
-                "account_id",
-                "occurred_on",
-                "amount",
-                "decision",
-                "selected_fact_id",
-                "mixed_transfer_debit",
-            )
-        }
-        for identity in source_ids
-    }
+    if awaiting_review := choices.keys() - review.approvals.keys():
+        plan["financial_review_required"] = dict.fromkeys(sorted(awaiting_review), True)
+    plan["financial_approvals"] = review.approvals
     plan["financial_effects"] = {
         key: review.effects[identity].model_dump(mode="json")
         for key, movement in movements.items()
@@ -491,28 +623,6 @@ def publish_financial_review(
         in review.effects
     }
     plan["financial_dependencies"] = {
-        str(identity): {
-            "state": fact.state.model_dump(mode="json"),
-            "account_id": str(fact.account_id),
-            "occurred_on": fact.occurred_on.isoformat(),
-            "amount": format_money(fact.amount),
-            "refunded_amount": format_money(fact.refunded_amount),
-            "last_refund_original_id": str(fact.last_refund_original_id)
-            if fact.last_refund_original_id
-            else None,
-        }
+        str(identity): _fact_evidence(fact)
         for identity, fact in review.existing.items()
     }
-
-
-def same_financial_review(
-    previous: dict[str, JsonValue], plan: dict[str, JsonValue]
-) -> bool:
-    return all(
-        previous.get(field) == plan.get(field)
-        for field in (
-            "financial_effects",
-            "financial_dependencies",
-            "financial_sources",
-        )
-    )

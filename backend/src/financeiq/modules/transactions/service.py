@@ -272,6 +272,14 @@ async def read_import_fact_states(
     }
 
 
+async def read_paired_import_transfer_sides(
+    session: AsyncSession, *, user_id: UUID, transaction_ids: set[UUID]
+) -> set[UUID]:
+    return await TransactionRepository(session, user_id=user_id).paired_transfer_sides(
+        transaction_ids
+    )
+
+
 async def read_import_fact_details(
     session: AsyncSession,
     *,

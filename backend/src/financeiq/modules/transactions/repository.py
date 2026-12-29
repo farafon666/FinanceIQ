@@ -297,6 +297,31 @@ class TransactionRepository:
         )
         return (await self._session.scalars(statement)).one_or_none()
 
+    async def paired_transfer_sides(self, transaction_ids: set[UUID]) -> set[UUID]:
+        if not transaction_ids:
+            return set()
+        ids = literal(sorted(transaction_ids), ARRAY(Uuid))
+        link = TransferLink
+        rows = await self._session.execute(
+            select(link.outgoing_transaction_id, link.incoming_transaction_id).where(
+                link.user_id == self._user_id,
+                link.ended_by_action_id.is_(None),
+                link.cancelled_by_id.is_(None),
+                link.outgoing_transaction_id.is_not(None),
+                link.incoming_transaction_id.is_not(None),
+                or_(
+                    link.outgoing_transaction_id == any_(ids),
+                    link.incoming_transaction_id == any_(ids),
+                ),
+            )
+        )
+        return {
+            side
+            for pair in rows.tuples()
+            for side in pair
+            if side is not None and side in transaction_ids
+        }
+
     async def end_transfer(self, link: TransferLink, *, action_id: UUID) -> None:
         link.ended_by_action_id = action_id
         # Release the old sides' active unique keys before inserting a replacement.

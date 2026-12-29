@@ -460,7 +460,7 @@ async def post_cancellation(
         422: {"model": ValidationErrorResponse},
         **{
             status: {"model": ErrorResponse}
-            for status in (400, 401, 403, 404, 408, 409, 413, 415, 429, 503)
+            for status in (400, 401, 403, 404, 408, 409, 413, 415, 503)
         },
     },
 )
@@ -470,12 +470,10 @@ async def post_import_confirmation(
     owner: CurrentWriteSession,
     session: DatabaseSession,
 ) -> Preview:
-    admission: ImportAdmission = request.app.state.import_admission
-    with admission.reserve(owner.user_id):
-        payload = await _read_preview_change(request, ConfirmImportRequest)
-        return await _until_disconnect(
-            request, confirm_import(session, owner.user_id, attempt_id, payload)
-        )
+    payload = await _read_preview_change(request, ConfirmImportRequest)
+    return await _until_disconnect(
+        request, confirm_import(session, owner.user_id, attempt_id, payload)
+    )
 
 
 @router.put(

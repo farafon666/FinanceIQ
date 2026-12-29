@@ -36,7 +36,6 @@ from financeiq.modules.imports.financial_decisions import (
     change_financial_decisions,
     publish_financial_review,
     review_financial_decisions,
-    same_financial_review,
     saved_financial_decisions,
 )
 from financeiq.modules.imports.limits import PREVIEW_TIMEOUT_SECONDS
@@ -71,6 +70,7 @@ from financeiq.modules.imports.preview_repository import (
     read_attempt,
     read_preview_plan,
     read_staged_source,
+    staged_warning_rows,
     summarize_staging,
 )
 from financeiq.modules.imports.preview_schemas import (
@@ -83,6 +83,7 @@ from financeiq.modules.imports.preview_schemas import (
     Preview,
     PreviewSummary,
 )
+from financeiq.modules.imports.preview_warnings import update_classification_warnings
 from financeiq.modules.imports.staging import stage_workbook
 from financeiq.modules.imports.staging_repository import StagingConflict
 from financeiq.modules.imports.upload import ReceivedWorkbook
@@ -105,6 +106,7 @@ _ACCOUNT_WARNING = Diagnostic(
     action="Для одного реального счёта повторно выбирайте тот же счёт FinanceIQ.",
 )
 _REUPLOAD = "Загрузите книгу Money Manager заново."
+_MAPPED_PLAN_VERSION = 2
 
 
 class InvalidPreviewMappings(ValueError):
@@ -495,6 +497,7 @@ def _build_mapped_plan(
                         "selected_fact_id",
                         "financial_effect",
                         "financial_decision",
+                        "financial_review_required",
                     },
                 ),
                 "sheet": movement.sheet_name,
@@ -543,6 +546,7 @@ def _build_mapped_plan(
             },
         }
     return {
+        "mapped_plan_version": _MAPPED_PLAN_VERSION,
         "source_digest": source_digest,
         "mappings": {
             str(item.mapping_id): str(chosen[item.mapping_id]) for item in mappings
@@ -634,7 +638,6 @@ async def change_mappings(
             matches, rules, mappings, chosen, source.digest, deadline
         )
         retain_match_decisions(previous, plan, rules, deadline)
-        summarize_match_decisions(plan, summary)
 
         async with _preview_transaction(session, deadline):
             await lock_financial_owner(session, user_id)
@@ -658,19 +661,13 @@ async def change_mappings(
             )
             _require_editable_preview(view, request.expected_preview_version)
             saved = saved_financial_decisions(previous)
-            if saved:
-                try:
-                    reviewed = await review_financial_decisions(
-                        session, user_id, plan, saved, rules, deadline
-                    )
-                except InvalidFinancialDecision:
-                    reviewed = None
-                publish_financial_review(plan, saved, reviewed)
-                if not same_financial_review(previous, plan) or previous.get(
-                    "financial_review_required"
-                ):
-                    publish_financial_review(plan, saved, None)
-                summarize_match_decisions(plan, summary)
+            reviewed = await review_financial_decisions(
+                session, user_id, plan, saved, rules, deadline, previous=previous
+            )
+            publish_financial_review(plan, saved, reviewed)
+            await _summarize_mapped_preview(
+                session, view, plan, summary, reviewed, deadline
+            )
             version = _publish(view, plan, deadline)
             if (
                 version != request.expected_preview_version
@@ -712,6 +709,8 @@ async def change_match_decisions(
         if summary.pending_count is None:
             raise PreviewConflict("preview_unavailable")
         plan = await read_preview_plan(session, user_id, attempt_id)
+        if plan.get("mapped_plan_version") != _MAPPED_PLAN_VERSION:
+            raise PreviewConflict("stale_preview")
         previous = plan.copy()
         matches = request.decisions
         financial = request.financial_decisions
@@ -724,7 +723,7 @@ async def change_match_decisions(
             else ()
         )
         links = apply_match_decisions(plan, matches, rules, deadline)
-        if financial:
+        if choices or financial:
             refresh_insert_categories(plan, rules, deadline)
         if links:
             accounts = {key.account_id for key, _ in links.values()}
@@ -738,25 +737,20 @@ async def change_match_decisions(
                 != links
             ):
                 raise PreviewConflict("stale_preview")
-        try:
-            reviewed = await review_financial_decisions(
-                session, user_id, plan, choices, rules, deadline
-            )
-        except InvalidFinancialDecision:
-            if financial:
-                raise
-            reviewed = None
+        reviewed = await review_financial_decisions(
+            session,
+            user_id,
+            plan,
+            choices,
+            rules,
+            deadline,
+            previous=previous,
+            submitted=financial,
+        )
         publish_financial_review(plan, choices, reviewed)
-        if (
-            choices
-            and not financial
-            and (
-                not same_financial_review(previous, plan)
-                or previous.get("financial_review_required")
-            )
-        ):
-            publish_financial_review(plan, choices, None)
-        summarize_match_decisions(plan, summary)
+        await _summarize_mapped_preview(
+            session, view, plan, summary, reviewed, deadline
+        )
         _publish(view, plan, deadline)
         return build_response(replace(view, summary=summary.model_dump(mode="json")))
 
@@ -809,11 +803,11 @@ async def verify_confirm_preview(
             raise PreviewConflict("stale_preview") from None
 
         summary = _require_editable_preview(view, expected_preview_version)
-        if (
-            confirm_source is not True
-            or summary.pending_count is None
-            or previous.get("financial_review_required")
-        ):
+        if confirm_source is not True or summary.pending_count is None:
+            raise PreviewConflict("preview_unavailable")
+        if previous.get("mapped_plan_version") != _MAPPED_PLAN_VERSION:
+            raise PreviewConflict("stale_preview")
+        if previous.get("financial_review_required"):
             raise PreviewConflict("preview_unavailable")
         stored_digest = view.record.preview_digest
         if stored_digest is None or stored_digest.hex() != preview_digest:
@@ -847,7 +841,7 @@ async def verify_confirm_preview(
             )
             decisions = saved_financial_decisions(previous)
             review = await review_financial_decisions(
-                session, user_id, plan, decisions, rules, deadline
+                session, user_id, plan, decisions, rules, deadline, previous=previous
             )
             publish_financial_review(plan, decisions, review)
         except (
@@ -857,7 +851,7 @@ async def verify_confirm_preview(
             ValidationError,
         ):
             raise PreviewConflict("stale_preview") from None
-        summarize_match_decisions(plan, summary)
+        await _summarize_mapped_preview(session, view, plan, summary, review, deadline)
         if (
             _digest(view, expected_preview_version, _content_hash(plan))
             != stored_digest
@@ -923,3 +917,24 @@ async def verify_confirm_preview(
             reviewed_preview=previous,
             finances=review,
         )
+
+
+async def _summarize_mapped_preview(
+    session: AsyncSession,
+    view: AttemptView,
+    plan: dict[str, JsonValue],
+    summary: PreviewSummary,
+    review: FinancialReview,
+    deadline: float,
+) -> None:
+    record = view.record
+    await update_classification_warnings(
+        session,
+        record.user_id,
+        plan,
+        summary,
+        review,
+        await staged_warning_rows(session, record.user_id, record.id),
+        deadline,
+    )
+    summarize_match_decisions(plan, summary)

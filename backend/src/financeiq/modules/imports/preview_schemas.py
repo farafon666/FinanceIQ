@@ -255,6 +255,7 @@ class MovementProposal(BaseModel):
     warnings: list[Diagnostic] = Field(default_factory=list)
     financial_effect: FinancialEffect | None = None
     financial_decision: FinancialDecision | None = None
+    financial_review_required: bool = False
 
 
 class PreviewMovement(BaseModel):

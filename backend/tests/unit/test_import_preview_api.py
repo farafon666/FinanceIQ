@@ -22,6 +22,11 @@ def test_openapi_documents_retry_and_cancelled_match_warning(
     upload = retry["requestBody"]["content"]["multipart/form-data"]["schema"]
     assert upload["required"] == ["file"]
     assert {"200", "201", "404", "409", "429"} <= retry["responses"].keys()
+    confirm = schema["paths"]["/api/v1/imports/attempts/{attempt_id}/confirm"]["post"]
+    assert {"200", "404", "409", "503"} <= confirm["responses"].keys()
+    assert "429" not in confirm["responses"]
+    proposal = schema["components"]["schemas"]["MovementProposal"]
+    assert proposal["properties"]["financial_review_required"]["type"] == "boolean"
     candidate = schema["components"]["schemas"]["MatchCandidate"]
     assert candidate["properties"]["warning"]["anyOf"] == [
         {"$ref": "#/components/schemas/Diagnostic"},
