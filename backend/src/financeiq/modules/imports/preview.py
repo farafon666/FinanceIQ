@@ -83,7 +83,7 @@ from financeiq.modules.imports.preview_schemas import (
     Preview,
     PreviewSummary,
 )
-from financeiq.modules.imports.preview_warnings import update_classification_warnings
+from financeiq.modules.imports.preview_warnings import update_preview_warnings
 from financeiq.modules.imports.staging import stage_workbook
 from financeiq.modules.imports.staging_repository import StagingConflict
 from financeiq.modules.imports.upload import ReceivedWorkbook
@@ -928,7 +928,7 @@ async def _summarize_mapped_preview(
     deadline: float,
 ) -> None:
     record = view.record
-    await update_classification_warnings(
+    await update_preview_warnings(
         session,
         record.user_id,
         plan,

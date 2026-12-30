@@ -800,16 +800,35 @@ async def test_approved_workbook_warnings_and_cash_flow_survive_cancel_and_retry
             for move in row["movements"]
         ]
 
-    def assert_unclassified_warning(plan: Preview) -> None:
+    async def assert_preview_warnings(path: str, plan: Preview) -> None:
         assert plan.summary is not None
-        assert plan.summary.warning_row_count == 1
-        assert [item.code for item in plan.summary.warnings].count(
-            "unclassified_movement"
-        ) == 1
+        warnings = [item.model_dump(mode="json") for item in plan.summary.warnings]
+        summary_codes = [item["code"] for item in warnings]
+        assert summary_codes.count("missing_category") == 1
+        assert summary_codes.count("unclassified_movement") == 1
+        assert [
+            (item["code"], item["account_id"])
+            for item in warnings
+            if item["code"]
+            in {"missing_confirmed_balance", "missing_history_confirmation"}
+        ] == [
+            ("missing_confirmed_balance", str(target)),
+            ("missing_history_confirmation", str(target)),
+        ]
+        assert plan.summary.warning_row_count == 6
+        assert (await client.get(path)).json() == plan.model_dump(mode="json")
+        for move in await movements(path):
+            proposal = cast(dict[str, object], move["proposal"])
+            codes = {
+                warning["code"]
+                for warning in cast(list[dict[str, str]], proposal["warnings"])
+            }
+            assert ("missing_category" in codes) == (move["side"] == "single")
+            assert ("unclassified_movement" in codes) == (move["side"] != "single")
 
     assert await active_total() == (0, Decimal("0"))
     path, plan, _ = await map_workbook(client, target)
-    assert_unclassified_warning(plan)
+    await assert_preview_warnings(path, plan)
     accepted = await submit(path, plan)
     assert accepted.status_code == 200, accepted.text
     first_result = accepted.json()["accepted_result"]
@@ -853,7 +872,7 @@ async def test_approved_workbook_warnings_and_cash_flow_survive_cancel_and_retry
         },
     )
     assert linked.status_code == 200, linked.text
-    assert_unclassified_warning(Preview.model_validate(linked.json()))
+    await assert_preview_warnings(overlap, Preview.model_validate(linked.json()))
     assert (
         await client.post(
             overlap.removesuffix("/preview") + "/abandon", headers=headers(client)
@@ -887,13 +906,193 @@ async def test_approved_workbook_warnings_and_cash_flow_survive_cancel_and_retry
     )
     assert chosen.status_code == 200, chosen.text
     retry_plan = Preview.model_validate(chosen.json())
-    assert_unclassified_warning(retry_plan)
+    await assert_preview_warnings(retry_path, retry_plan)
     assert (await submit(retry_path, retry_plan)).status_code == 200
     replay = await submit(path, plan)
     assert replay.status_code == 200, replay.text
     assert replay.json()["accepted_result"] == first_result
     assert replay.json()["cancellation_id"] == cancelled.json()["cancellation_id"]
     assert await active_total() == (7, Decimal("4089.75"))
+
+
+async def test_preview_account_warnings_follow_active_confirmations(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+) -> None:
+    client, other = clients
+    target = await account(client, "Target")
+    alternative = await account(client, "Alternative")
+    foreign = await account(other, "Foreign")
+    day = "2026-09-01"
+    interval = {"start_date": day, "end_date": day}
+
+    async def confirm_balance(owner: httpx.AsyncClient, account_id: str) -> None:
+        response = await owner.post(
+            f"/api/v1/accounts/{account_id}/balance-confirmations/{day}",
+            headers=headers(owner),
+            json={"request_id": str(uuid4()), "balance": "0.00", "eod_balance": True},
+        )
+        assert response.status_code == 201, response.text
+
+    async def confirm_history(owner: httpx.AsyncClient, account_id: str) -> str:
+        url = f"/api/v1/accounts/{account_id}/history-confirmations"
+        reviewed = await owner.get(url + "/preview", params=interval)
+        assert reviewed.status_code == 200, reviewed.text
+        response = await owner.post(
+            url,
+            headers=headers(owner),
+            json=interval
+            | {
+                "request_id": str(uuid4()),
+                "observed_facts_digest": reviewed.json()["observed_facts_digest"],
+                "history_complete": True,
+            },
+        )
+        assert response.status_code == 201, response.text
+        return response.headers["location"]
+
+    def account_warnings(plan: Preview) -> set[tuple[str, str]]:
+        assert plan.summary is not None
+        return {
+            (warning.code, str(warning.account_id))
+            for warning in plan.summary.warnings
+            if warning.account_id is not None
+        }
+
+    await confirm_balance(other, foreign)
+    await confirm_history(other, foreign)
+    await confirm_history(client, alternative)
+    path, plan, mappings = await map_workbook(client, UUID(target))
+    missing_balance = "missing_confirmed_balance"
+    missing_history = "missing_history_confirmation"
+    assert account_warnings(plan) == {
+        (missing_balance, target),
+        (missing_history, target),
+    }
+
+    async def remap(plan: Preview, choices: list[dict[str, str]]) -> Preview:
+        updated = await client.put(
+            path + "/mappings",
+            headers=headers(client),
+            json={
+                "expected_preview_version": plan.preview_version,
+                "mappings": choices,
+            },
+        )
+        assert updated.status_code == 200, updated.text
+        return Preview.model_validate(updated.json())
+
+    await confirm_balance(client, target)
+    stale = await client.post(
+        confirm_url(path), headers=headers(client), json=confirm_payload(plan)
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "stale_preview"
+    plan = await remap(plan, mappings)
+    assert account_warnings(plan) == {(missing_history, target)}
+    confirmed = await confirm_history(client, target)
+    plan = await remap(plan, mappings)
+    assert account_warnings(plan) == set()
+
+    mixed = [mappings[0] | {"account_id": alternative}, mappings[1]]
+    plan = await remap(plan, mixed)
+    assert account_warnings(plan) == {(missing_balance, alternative)}
+    revoked = await client.post(
+        confirmed + "/revoke",
+        headers=headers(client),
+        json={"request_id": str(uuid4())},
+    )
+    assert revoked.status_code == 200, revoked.text
+    plan = await remap(plan, mixed)
+    assert account_warnings(plan) == {
+        (missing_balance, alternative),
+        (missing_history, target),
+    }
+    assert await remap(plan, mixed) == plan
+
+
+async def test_linked_refund_warning_follows_the_original_category(
+    clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+    financial_engine: AsyncEngine,
+) -> None:
+    client, _ = clients
+    target = UUID(await account(client, "Refund account"))
+    uploaded = await upload(client, "approved")
+    assert uploaded.status_code == 201, uploaded.text
+    path = uploaded.headers["location"]
+
+    async def refund_movement() -> dict[str, object]:
+        rows = (await client.get(path + "/rows")).json()["items"]
+        return cast(
+            dict[str, object],
+            next(
+                row["movements"][0]
+                for row in rows
+                if (row["sheet"], row["row_number"]) == ("Доходы", 4)
+            ),
+        )
+
+    movement = await refund_movement()
+    async with financial_engine.begin() as connection:
+        owner = await connection.scalar(
+            text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
+        )
+        category = await connection.scalar(
+            text(
+                "SELECT id FROM categories WHERE user_id=:id AND kind='expense' LIMIT 1"
+            ),
+            {"id": owner},
+        )
+        original = await book(connection, ("-900.00",), owner=owner, account=target)
+        refund = await book(
+            connection,
+            (cast(str, movement["amount"]),),
+            owner=owner,
+            account=target,
+            occurred_on=cast(str, movement["occurred_on"]),
+        )
+        await classify(
+            connection,
+            refund,
+            refund.facts[0],
+            kind="link_refund",
+            changes={"kind": "refund", "refund_of_transaction_id": original.facts[0]},
+        )
+    _, plan, _ = await map_uploaded_workbook(client, target, uploaded)
+    original_url = f"/api/v1/transactions/{original.facts[0]}"
+    for category_id in (str(category), None):
+        state = (await client.get(original_url)).json()
+        changed = await client.patch(
+            original_url + "/category",
+            headers=headers(client),
+            json={
+                "expected_revision": state["revision"],
+                "request_id": str(uuid4()),
+                "category_id": category_id,
+            },
+        )
+        assert changed.status_code == 200, changed.text
+        saved = await client.patch(
+            path + "/decisions",
+            headers=headers(client),
+            json={
+                "expected_preview_version": plan.preview_version,
+                "decisions": [
+                    {
+                        "movement_id": movement["movement_id"],
+                        "decision": "link",
+                        "fact_id": str(refund.facts[0]),
+                    }
+                ],
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        plan = Preview.model_validate(saved.json())
+        proposal = cast(dict[str, object], (await refund_movement())["proposal"])
+        codes = {
+            warning["code"]
+            for warning in cast(list[dict[str, str]], proposal["warnings"])
+        }
+        assert ("missing_category" in codes) == (category_id is None)
 
 
 @pytest.mark.parametrize("paired", [True, False])
@@ -948,7 +1147,7 @@ async def test_link_warning_uses_existing_transfer_relationship(
         },
     )
     assert saved.status_code == 200, saved.text
-    assert saved.json()["summary"]["warning_row_count"] == 1
+    assert saved.json()["summary"]["warning_row_count"] == 6
     assert (
         "unmatched_transfer"
         in {warning["code"] for warning in saved.json()["summary"]["warnings"]}
@@ -2049,10 +2248,6 @@ async def test_confirm_replays_saved_result_after_response_is_lost(
 ) -> None:
     client, other = clients
     target = UUID(await account(client, "Confirm target"))
-    path, published, _ = await map_workbook(client, target)
-    assert published.summary is not None
-    url = confirm_url(path)
-    payload = confirm_payload(published)
     async with financial_engine.begin() as connection:
         owner = await connection.scalar(
             text("SELECT user_id FROM accounts WHERE id=:id"), {"id": target}
@@ -2061,6 +2256,10 @@ async def test_confirm_replays_saved_result_after_response_is_lost(
         history = await confirmation(
             connection, fixture, start="2026-09-01", end="2026-12-01"
         )
+    path, published, _ = await map_workbook(client, target)
+    assert published.summary is not None
+    url = confirm_url(path)
+    payload = confirm_payload(published)
 
     async def lose_response(response: httpx.Response) -> None:
         assert response.status_code == 200, response.text
@@ -2407,7 +2606,7 @@ async def test_confirm_posts_reviewed_categories_transfer_and_refund(
     )
     assert saved.status_code == 200, saved.text
     reviewed = saved.json()
-    assert reviewed["summary"]["warning_row_count"] == 0
+    assert reviewed["summary"]["warning_row_count"] == 3
     assert "unclassified_movement" not in {
         item["code"] for item in reviewed["summary"]["warnings"]
     }
@@ -2416,6 +2615,15 @@ async def test_confirm_posts_reviewed_categories_transfer_and_refund(
         move["movement_id"]: move["proposal"]
         for row in rows
         for move in row["movements"]
+    }
+    assert {
+        movement_id
+        for movement_id, proposal in movements.items()
+        if "missing_category" in {warning["code"] for warning in proposal["warnings"]}
+    } == {
+        purchase["movement_id"],
+        refund["movement_id"],
+        by_row["Доходы", 3][0]["movement_id"],
     }
     assert (
         movements[refund["movement_id"]]["financial_effect"]["category_origin"]
@@ -2637,8 +2845,8 @@ async def test_confirm_accepts_unlinked_refund_and_one_side_of_unequal_transfer(
     )
     assert saved.status_code == 200, saved.text
     summary = saved.json()["summary"]
-    assert summary["warning_row_count"] == 1
-    assert {"unclassified_movement", "unmatched_transfer"} <= {
+    assert summary["warning_row_count"] == 6
+    assert {"missing_category", "unclassified_movement", "unmatched_transfer"} <= {
         item["code"] for item in summary["warnings"]
     }
     response = await client.post(
@@ -3413,7 +3621,7 @@ async def test_import_publishes_and_remaps_without_financial_changes(
     assert mapped.json()["summary"]["proposed_insert_count"] == 7
     rows = (await client.get(f"{path}/rows")).json()["items"]
     assert sum(len(row["movements"]) for row in rows) == 7
-    assert mapped.json()["summary"]["warning_row_count"] == 1
+    assert mapped.json()["summary"]["warning_row_count"] == 6
     assert [warning["code"] for warning in mapped.json()["summary"]["warnings"]].count(
         "unclassified_movement"
     ) == 1

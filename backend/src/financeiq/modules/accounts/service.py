@@ -15,6 +15,7 @@ from financeiq.db.locks import lock_financial_owner
 from financeiq.db.session import transaction
 from financeiq.modules.accounts.models import Account
 from financeiq.modules.accounts.repository import (
+    AccountConfirmationStatus,
     AccountRepository,
     ConfirmedBalance,
     ConfirmedHistory,
@@ -35,6 +36,14 @@ from financeiq.shared.money import format_money
 
 _PLAN_VERSION = 1
 _SCHEMA_VERSION = 1
+
+
+async def read_account_confirmation_statuses(
+    session: AsyncSession, *, user_id: UUID, account_ids: set[UUID]
+) -> list[AccountConfirmationStatus]:
+    return await AccountRepository(
+        session, user_id=user_id
+    ).active_confirmation_statuses(account_ids)
 
 
 async def history_affected_by_cancellation(

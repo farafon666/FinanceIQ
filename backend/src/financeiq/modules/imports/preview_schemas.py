@@ -171,6 +171,9 @@ class Diagnostic(BaseModel):
     field: str | None = None
     side: Literal["outgoing", "incoming"] | None = None
     mapping_id: UUID | None = None
+    account_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
     def from_parser(cls, issue: ParserIssue) -> Diagnostic:

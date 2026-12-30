@@ -66,6 +66,13 @@ class HistoryInterval:
     end_date: date
 
 
+@dataclass(frozen=True)
+class AccountConfirmationStatus:
+    account_id: UUID
+    has_balance: bool
+    has_history: bool
+
+
 class AccountRepository:
     def __init__(self, session: AsyncSession, *, user_id: UUID) -> None:
         self._session = session
@@ -76,6 +83,41 @@ class AccountRepository:
             select(Account).where(Account.user_id == self._user_id).order_by(Account.id)
         )
         return list(await self._session.scalars(statement))
+
+    async def active_confirmation_statuses(
+        self, account_ids: set[UUID]
+    ) -> list[AccountConfirmationStatus]:
+        if not account_ids:
+            return []
+        balance = BalanceConfirmation
+        history = HistoryConfirmation
+        has_balance = (
+            select(1)
+            .where(
+                balance.user_id == self._user_id,
+                balance.account_id == Account.id,
+                balance.revocation_action_id.is_(None),
+            )
+            .exists()
+        )
+        has_history = (
+            select(1)
+            .where(
+                history.user_id == self._user_id,
+                history.account_id == Account.id,
+                history.revocation_action_id.is_(None),
+            )
+            .exists()
+        )
+        statement = (
+            select(Account.id, has_balance, has_history)
+            .where(Account.user_id == self._user_id, Account.id.in_(account_ids))
+            .order_by(Account.id)
+        )
+        return [
+            AccountConfirmationStatus(*row)
+            for row in (await self._session.execute(statement)).tuples()
+        ]
 
     def _account_scope(self, account_id: UUID) -> ColumnElement[bool]:
         return (Account.user_id == self._user_id) & (Account.id == account_id)
